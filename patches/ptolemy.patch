@@ -1,0 +1,1606 @@
+diff --git a/epicycle/interp.c b/epicycle/interp.c
+index bad88c7..c8d45e4 100644
+--- a/epicycle/interp.c
++++ b/epicycle/interp.c
+@@ -1268,7 +1268,8 @@ int interp_step(CPU *c) {
+                         goto next; // isync
+                     case 50:
+                         PRIV();
+-                        setmsr(c, c->spr[SPR_SRR1] & ~MSR_POW);
++                        /* ILE is neither saved in SRR1 nor restored from it. */
++                        setmsr(c, (c->spr[SPR_SRR1] & ~(MSR_POW | MSR_ILE)) | (c->msr & MSR_ILE));
+                         npc = c->spr[SPR_SRR0] & ~3u;
+                         csync(c);
+                         goto next; // rfi
+diff --git a/include/adb.h b/include/adb.h
+new file mode 100644
+index 0000000..5850c62
+--- /dev/null
++++ b/include/adb.h
+@@ -0,0 +1,32 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef PT_ADB_H
++#define PT_ADB_H
++#include <stdint.h>
++/* An Apple Extended Keyboard and a two-button mouse on the Apple Desktop Bus behind the PMU: for guests without a USB
++ * HID driver (Windows NT). Not attached by default. CPU owner only. */
++typedef struct {
++    uint8_t address, handler, enable;
++} PtAdbDevice;
++typedef struct {
++    int attached;
++    PtAdbDevice device[2];        /* 0: keyboard, 1: mouse */
++    uint8_t keys[128], down[128]; /* key transitions waiting for the guest; what it was told is down, by ADB code */
++    unsigned key_first, key_count;
++    int32_t dx, dy;
++    uint8_t buttons, told;
++    uint32_t abs_x, abs_y;
++    int abs_known;
++} PtAdb;
++void pt_adb_init(PtAdb *, int attached);
++/* Runs one bus command (command byte, then its data) and returns the length of the reply data: 0, no device answered. */
++unsigned pt_adb_command(PtAdb *, const uint8_t *in, unsigned size, uint8_t reply[8]);
++/* The automatic poll: the first device of the address mask with something to say. Returns the reply's length and the
++ * Talk command it answers, or 0. */
++unsigned pt_adb_poll(PtAdb *, uint16_t mask, uint8_t *command, uint8_t reply[8]);
++int pt_adb_waiting(const PtAdb *);
++void pt_adb_key(PtAdb *, unsigned hid_usage, int pressed);
++void pt_adb_relative(PtAdb *, unsigned buttons, int32_t dx, int32_t dy);
++/* x, y: 0..32767 across the screen; the mouse moves by the difference, in pixels of width x height. */
++void pt_adb_absolute(PtAdb *, unsigned buttons, uint32_t x, uint32_t y, unsigned width, unsigned height);
++void pt_adb_release(PtAdb *);
++#endif
+diff --git a/include/devices.h b/include/devices.h
+index 77d20d5..ee01e0f 100644
+--- a/include/devices.h
++++ b/include/devices.h
+@@ -33,6 +33,7 @@ struct PtDevices {
+     PtUsbUvc camera; /* PT_CAMERA=1: on the fifth port of the root hub; otherwise not attached */
+     int camera_on;
+     PtHid hid[3];
++    PtUsbHub hub; /* --usb-hub */
+     PtOhci usb;
+     PtPcm pcm;
+     PtScreamer sound;
+diff --git a/include/ohci.h b/include/ohci.h
+index d32d379..d33568a 100644
+--- a/include/ohci.h
++++ b/include/ohci.h
+@@ -3,12 +3,15 @@
+ #define PT_OHCI_H
+ #include "dma.h"
+ #include "hid.h"
++#include "usb_hub.h"
+ typedef struct {
+     PtRam ram;
+     PtUsbDevice device[5];
+     uint32_t reg[24], ports[5], done;
+     unsigned reset_ticks[5], done_delay, nports; /* nports: 4, or 5 once a camera is attached */
+     int default_port, bus_master; /* board updates PCI command bit 2 */
++    PtUsbHub *hub; /* on port 1, or NULL */
++    unsigned unplugged; /* bit k: the cable of port k + 1 is out */
+     int quiet, waiting; /* quiet: see pt_ohci_quiet; waiting: a control or bulk transfer got no answer in this frame */
+     void (*irq)(void *, int);
+     void *opaque;
+@@ -18,6 +21,10 @@ void pt_ohci_init(PtOhci *, PtRam, PtHid *keyboard, PtHid *mouse, PtHid *tablet,
+ void pt_ohci_storage(PtOhci *, const PtUsbDevice *);
+ /* Before the CPU runs: a fifth root hub port with this device on it. Without the call the hub has four ports. */
+ void pt_ohci_camera(PtOhci *, const PtUsbDevice *);
++/* Before the CPU runs: only this hub, on port 1, with the keyboard and the mouse behind it. */
++void pt_ohci_hub(PtOhci *, PtUsbHub *);
++/* CPU owner, tests: the cable of root hub port k + 1 goes in or out. */
++void pt_ohci_plug(PtOhci *, unsigned k, int in);
+ uint32_t pt_ohci_read(PtOhci *, unsigned offset);
+ void pt_ohci_write(PtOhci *, unsigned offset, uint32_t);
+ int pt_ohci_needs_clock(const PtOhci *);
+diff --git a/include/pmu.h b/include/pmu.h
+index cdf23bf..1373728 100644
+--- a/include/pmu.h
++++ b/include/pmu.h
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ #ifndef PT_PMU_H
+ #define PT_PMU_H
++#include "adb.h"
+ #include "platform.h"
+ typedef struct {
+     uint8_t levels[8], pins[36];
+@@ -60,6 +61,14 @@ typedef struct {
+     uint8_t ac, battery, lid, volume, brightness, power[2];
+     uint16_t charge, capacity, voltage;
+     int16_t current;
++    /* With devices on the bus (adb.attached): the reply that goes with PMU interrupt bit 10h (the command byte, then the
++     * data), the addresses polled automatically and the next poll. */
++    PtAdb adb;
++    uint8_t adb_reply[9];
++    unsigned adb_size;
++    uint16_t adb_mask;
++    uint64_t adb_at;
++    int adb_raised;
+ } PtPmu;
+ void pt_pmu_init(PtPmu *, PtGpio *, uint64_t now_ns, uint32_t unix_seconds, void (*)(void *, int), void *);
+ void pt_pmu_service(PtPmu *, uint64_t now_ns);
+diff --git a/include/usb_hub.h b/include/usb_hub.h
+new file mode 100644
+index 0000000..1ba3187
+--- /dev/null
++++ b/include/usb_hub.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef PT_USB_HUB_H
++#define PT_USB_HUB_H
++#include "usb.h"
++/* --usb-hub: a three-port full-speed hub with low-speed devices behind it, as the hub inside the iMac's keyboard: the
++ * keyboard itself on port 1, the mouse on port 2. CPU owner only. */
++enum { PT_USB_HUB_PORTS = 3 };
++typedef struct {
++    PtUsbDevice child[PT_USB_HUB_PORTS];
++    uint8_t plugged[PT_USB_HUB_PORTS];
++    uint16_t status[PT_USB_HUB_PORTS], change[PT_USB_HUB_PORTS]; /* USB 1.1, 11.16.2.6: wPortStatus, wPortChange */
++    unsigned reset_ticks[PT_USB_HUB_PORTS];
++    int default_port; /* the port reset last: its device answers address 0 */
++    uint8_t address, configuration, setup[8], control[64];
++    unsigned length, position, phase;
++} PtUsbHub;
++void pt_usb_hub_init(PtUsbHub *);
++PtUsbDevice pt_usb_hub_device(PtUsbHub *);
++/* A cable on port 0..2 goes in or out. */
++void pt_usb_hub_plug(PtUsbHub *, unsigned port, int in);
++/* Once per USB frame: ends port resets. 1 while a port is in reset. */
++int pt_usb_hub_frame(PtUsbHub *);
++/* The device behind the hub that answers this address on an enabled port, or NULL. All of them are low speed. */
++PtUsbDevice *pt_usb_hub_find(PtUsbHub *, unsigned address);
++#endif
+diff --git a/src/adb.c b/src/adb.c
+new file mode 100644
+index 0000000..f752c3e
+--- /dev/null
++++ b/src/adb.c
+@@ -0,0 +1,153 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "adb.h"
++#include <string.h>
++enum { NONE = 0xff };
++/* HID keyboard usage -> ADB key code of the Apple Extended Keyboard. */
++static const uint8_t adb_code[0x68] = {
++    NONE, NONE, NONE, NONE, 0x00, 0x0b, 0x08, 0x02, 0x0e, 0x03, 0x05, 0x04, 0x22, 0x26, 0x28, 0x25, /* 00: a.. */
++    0x2e, 0x2d, 0x1f, 0x23, 0x0c, 0x0f, 0x01, 0x11, 0x20, 0x09, 0x0d, 0x07, 0x10, 0x06, 0x12, 0x13, /* 10: m.. 1 2 */
++    0x14, 0x15, 0x17, 0x16, 0x1a, 0x1c, 0x19, 0x1d, 0x24, 0x35, 0x33, 0x30, 0x31, 0x1b, 0x18, 0x21, /* 20: 3.. */
++    0x1e, 0x2a, 0x2a, 0x29, 0x27, 0x32, 0x2b, 0x2f, 0x2c, 0x39, 0x7a, 0x78, 0x63, 0x76, 0x60, 0x61, /* 30: ].. F6 */
++    0x62, 0x64, 0x65, 0x6d, 0x67, 0x6f, 0x69, 0x6b, 0x71, 0x72, 0x73, 0x74, 0x75, 0x77, 0x79, 0x3c, /* 40: F7.. right */
++    0x3b, 0x3d, 0x3e, 0x47, 0x4b, 0x43, 0x4e, 0x45, 0x4c, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, /* 50: left.. */
++    0x5b, 0x5c, 0x52, 0x41, 0x0a, NONE, NONE, 0x51,                                                 /* 60: 8 9 0 . */
++};
++static const uint8_t adb_modifier[8] = {0x36, 0x38, 0x3a, 0x37, 0x7d, 0x7b, 0x7c, 0x37}; /* usages e0..e7 */
++static void adb_reset(PtAdb *a) {
++    a->device[0] = (PtAdbDevice){2, 2, 1};
++    a->device[1] = (PtAdbDevice){3, 1, 1};
++}
++void pt_adb_init(PtAdb *a, int attached) {
++    memset(a, 0, sizeof *a);
++    a->attached = attached;
++    adb_reset(a);
++}
++static void key_push(PtAdb *a, uint8_t value) {
++    if (a->key_count == sizeof a->keys)
++        return;
++    a->keys[(a->key_first + a->key_count++) % sizeof a->keys] = value;
++}
++static uint8_t key_pop(PtAdb *a) {
++    uint8_t value = a->keys[a->key_first];
++    a->key_first = (a->key_first + 1) % sizeof a->keys;
++    a->key_count--;
++    return value;
++}
++static void key_code(PtAdb *a, uint8_t code, int pressed) {
++    if (code == NONE || a->down[code] == !!pressed || a->key_count == sizeof a->keys)
++        return;
++    a->down[code] = !!pressed;
++    key_push(a, (uint8_t)(code | (pressed ? 0 : 0x80)));
++}
++void pt_adb_key(PtAdb *a, unsigned usage, int pressed) {
++    if (usage >= 0xe0 && usage < 0xe8)
++        key_code(a, adb_modifier[usage - 0xe0], pressed);
++    else if (usage < sizeof adb_code)
++        key_code(a, adb_code[usage], pressed);
++}
++void pt_adb_relative(PtAdb *a, unsigned buttons, int32_t dx, int32_t dy) {
++    a->dx += dx;
++    a->dy += dy;
++    a->buttons = buttons & 3;
++}
++void pt_adb_absolute(PtAdb *a, unsigned buttons, uint32_t x, uint32_t y, unsigned width, unsigned height) {
++    x = (uint32_t)((uint64_t)x * width / 32768);
++    y = (uint32_t)((uint64_t)y * height / 32768);
++    int known = a->abs_known;
++    pt_adb_relative(a, buttons, known ? (int32_t)(x - a->abs_x) : 0, known ? (int32_t)(y - a->abs_y) : 0);
++    a->abs_x = x;
++    a->abs_y = y;
++    a->abs_known = 1;
++}
++void pt_adb_release(PtAdb *a) {
++    for (unsigned k = 0; k < sizeof a->down; k++)
++        if (a->down[k])
++            key_code(a, (uint8_t)k, 0);
++    a->buttons = 0;
++}
++static int waiting(const PtAdb *a, unsigned which) {
++    return a->attached && a->device[which].enable &&
++           (which ? a->dx || a->dy || a->buttons != a->told : a->key_count != 0);
++}
++int pt_adb_waiting(const PtAdb *a) {
++    return waiting(a, 0) || waiting(a, 1);
++}
++static int32_t step(int32_t *left) {
++    int32_t s = *left < -64 ? -64 : *left > 63 ? 63 : *left;
++    *left -= s;
++    return s;
++}
++static unsigned talk(PtAdb *a, unsigned which, unsigned reg, uint8_t *r) {
++    PtAdbDevice *d = &a->device[which];
++    if (reg == 3) {
++        r[0] = (uint8_t)(0x40 | (d->enable ? 0x20 : 0) | d->address);
++        r[1] = d->handler;
++        return 2;
++    }
++    if (!which && reg == 2) { /* register 2: modifiers, 0 is down; the LEDs are off */
++        static const struct { uint8_t code, bit; } map[] = {{0x33, 6}, {0x39, 5}, {0x36, 3}, {0x7d, 3},
++                                                            {0x38, 2}, {0x7b, 2}, {0x3a, 1}, {0x7c, 1}, {0x37, 0}};
++        r[0] = r[1] = 0xff;
++        for (unsigned k = 0; k < sizeof map / sizeof *map; k++)
++            if (a->down[map[k].code])
++                r[0] &= (uint8_t)~(1u << map[k].bit);
++        return 2;
++    }
++    if (reg || !waiting(a, which))
++        return 0;
++    if (!which) {
++        r[0] = key_pop(a);
++        r[1] = a->key_count ? key_pop(a) : 0xff;
++        return 2;
++    }
++    a->told = a->buttons;
++    r[0] = (uint8_t)((step(&a->dy) & 0x7f) | (a->told & 1 ? 0 : 0x80)); /* a released button reads 1 */
++    r[1] = (uint8_t)((step(&a->dx) & 0x7f) | (a->told & 2 ? 0 : 0x80));
++    return 2;
++}
++static void listen(PtAdb *a, unsigned which, unsigned reg, const uint8_t *data, unsigned size) {
++    PtAdbDevice *d = &a->device[which];
++    if (reg != 3 || size < 2)
++        return;
++    uint8_t address = data[0] & 15, handler = data[1];
++    if (handler == 0 || handler == 0xfe) { /* move; the bus has one device at each address, so there is no collision */
++        d->address = address;
++        if (!handler)
++            d->enable = !!(data[0] & 0x20);
++    } else if (handler != 0xff && handler != 0xfd && (which ? handler <= 2 : handler <= 3))
++        d->handler = handler;
++}
++unsigned pt_adb_command(PtAdb *a, const uint8_t *in, unsigned size, uint8_t reply[8]) {
++    if (!a->attached || !size)
++        return 0;
++    unsigned address = in[0] >> 4, op = in[0] >> 2 & 3, reg = in[0] & 3;
++    if (!op && !reg) { /* SendReset */
++        adb_reset(a);
++        a->key_count = 0;
++        a->dx = a->dy = 0;
++        return 0;
++    }
++    for (unsigned k = 0; k < 2; k++)
++        if (a->device[k].address == address) {
++            if (op == 3)
++                return talk(a, k, reg, reply);
++            if (op == 2)
++                listen(a, k, reg, in + 1, size - 1);
++            else if (!op && reg == 1) { /* Flush */
++                if (k)
++                    a->dx = a->dy = 0;
++                else
++                    a->key_count = 0;
++            }
++            return 0;
++        }
++    return 0;
++}
++unsigned pt_adb_poll(PtAdb *a, uint16_t mask, uint8_t *command, uint8_t reply[8]) {
++    for (unsigned k = 0; k < 2; k++)
++        if (mask & 1u << a->device[k].address && waiting(a, k)) {
++            *command = (uint8_t)(a->device[k].address << 4 | 0xc);
++            return talk(a, k, 0, reply);
++        }
++    return 0;
++}
+diff --git a/src/devices.c b/src/devices.c
+index e777ffa..7b18fce 100644
+--- a/src/devices.c
++++ b/src/devices.c
+@@ -548,7 +548,18 @@ void pt_devices_service(PtDevices *d, uint64_t now) {
+     PtInputEvent event;
+     d->classic_hidden = nd_classic_hidden(d, now);
+     for (unsigned budget = 0; budget < 128 && pt_input_take(&d->input, &event); budget++) {
+-        if (event.type == PT_INPUT_KEY)
++        if (d->pmu.adb.attached) { /* the keyboard and mouse are on the ADB, not on USB */
++            uint32_t screen = atomic_load_explicit(&classic_screen, memory_order_relaxed);
++            if (event.type == PT_INPUT_KEY)
++                pt_adb_key(&d->pmu.adb, event.usage, (int)event.pressed);
++            else if (event.type == PT_INPUT_RELATIVE)
++                pt_adb_relative(&d->pmu.adb, event.buttons, event.x, event.y);
++            else if (event.type == PT_INPUT_ABSOLUTE)
++                pt_adb_absolute(&d->pmu.adb, event.buttons, (uint32_t)event.x, (uint32_t)event.y,
++                                screen ? screen >> 16 : 1024, screen ? screen & 0xffff : 768);
++            else
++                pt_adb_release(&d->pmu.adb);
++        } else if (event.type == PT_INPUT_KEY)
+             pt_hid_key(&d->hid[0], event.usage, event.pressed);
+         else if (event.type == PT_INPUT_RELATIVE || event.type == PT_INPUT_ABSOLUTE) {
+             if (!nd_classic_take(d, &event, now))
+diff --git a/src/firmware.c b/src/firmware.c
+index 02dbb85..c753c05 100644
+--- a/src/firmware.c
++++ b/src/firmware.c
+@@ -432,6 +432,8 @@ static void network_irq(void *opaque, int level) {
+     pt_pic_line(&pic, 30, 1, level);
+ }
+ static int radeon_fast;
++static int adb_input, usb_hub;
++static int rtc_local;
+ static int pointer_as_mouse;
+ static const char *radeon_id; /* --radeon-id 4966: the card as a Radeon 9000 (RV250) - the Radeon Mac OS X 10.2 drives;
+                                * 5157, 5144: a Radeon 7500 (RV200), the first Radeon (R100) - Mac OS X 10.1, 10.0 */
+@@ -746,7 +748,7 @@ static void shot(void);
+ static unsigned cpu_speed(unsigned percent);
+ /* --input-script FILE (tests): timed guest input, CPU thread. Lines "SEC abs X Y BUTTONS" (0..32767), "SEC rel DX DY
+  * BUTTONS" (the relative mouse, as a captured window sends it), "SEC key USB-USAGE PRESSED", "SEC speed PERCENT",
+- * "SEC shot"; SEC from machine
++ * "SEC shot", "SEC usb PORT PLUGGED" (a root hub port, 1.., or with 10 added one of --usb-hub's); SEC from machine
+  * start, ascending, or "+SEC" after the previous line ran. The file is followed (read again every 100 ms at its end),
+  * so a test can append lines while the guest runs and play interactively. */
+ static FILE *script;
+@@ -784,6 +786,11 @@ static void script_run(void) {
+         } else if (!strcmp(op, "shot")) {
+             if (shot_dir)
+                 shot();
++        } else if (!strcmp(op, "usb")) {
++            if (a > 10)
++                pt_usb_hub_plug(&peripherals.hub, a - 11, b != 0);
++            else if (a)
++                pt_ohci_plug(&peripherals.usb, a - 1, b != 0);
+         } else if (!strcmp(op, "screen")) { /* T screen: View > Voodoo5 Screen, as the window's menu (tests) */
+             pt_voodoo5_screen(1);
+         } else if (
+@@ -1445,6 +1452,7 @@ static void pci_init(void) {
+         uint32_t id = identity && !strcmp(identity, "4966")   ? 0x49661002
+                       : identity && !strcmp(identity, "5157") ? 0x51571002 /* Radeon 7500: src/optics/r100.h */
+                       : identity && !strcmp(identity, "5144") ? 0x51441002 /* the first Radeon, as the 7500 */
++                      : identity && !strcmp(identity, "5046") ? 0x50461002 /* Rage 128 Pro (iMac G3 of 2000): 2D only */
+                                                               : 0x4e441002;
+         memset(config[14], 0, 256);
+         pt_write_le(config[14], 4, id);
+@@ -2876,6 +2884,12 @@ int main(int argc, char **argv) {
+             vsa_second = 1;
+         } else if (!strcmp(argv[i], "--pointer-as-mouse")) { /* a Mac OS X 10.2 machine (hid.h) */
+             pointer_as_mouse = 1;
++        } else if (!strcmp(argv[i], "--adb")) { /* Windows NT: keyboard and mouse on the ADB (adb.h) */
++            adb_input = 1;
++        } else if (!strcmp(argv[i], "--usb-hub")) { /* keyboard and mouse as on an iMac: on the keyboard's hub, no tablet */
++            usb_hub = 1;
++        } else if (!strcmp(argv[i], "--rtc-local")) { /* Windows NT reads the clock as local time, Mac OS X as UTC */
++            rtc_local = 1;
+         } else if (!strcmp(argv[i], "--radeon-id") && i + 1 < argc) {
+             radeon_id = argv[++i];
+             setenv("PT_RADEON_ID", radeon_id, 1); /* Optics reads it: the R200 3D path (src/optics/r200.h) */
+@@ -2902,7 +2916,7 @@ int main(int argc, char **argv) {
+             usb_save = argv[++i];
+         else {
+             fprintf(stderr,
+-                    "Usage: %s --rom FILE [--seconds N] [--trace NEW.jsonl] [--interpreter] [--devices] [--voodoo] [--pointer-as-mouse] [--network-gmac] [--disk-readonly RAW] [--audio] [--network-shared | --network-socket PATH | --network-user] [--nvram FILE] [--ram-mb 512..2048] [--boot] [--boot-device OF-PATH] [--cd RAW-ISO-OR-RDISK] [--radeon | --radeon-fast] [--vram-mb 128|256] [--radeon-id 4966] [--cpu 750|7400|7447a|7455] [--usb-disk CLONED-RAW] [--input-script FILE] [--agent-socket PRIVATE-PATH] [--shots DIR SECONDS] [--window] [--of NAME=VALUE]... [--boot-cd] [--disk CLONED-RAW] [--overlay] [--usb-save NEW-RAW]\n",
++                    "Usage: %s --rom FILE [--seconds N] [--trace NEW.jsonl] [--interpreter] [--devices] [--voodoo] [--pointer-as-mouse] [--adb] [--usb-hub] [--rtc-local] [--network-gmac] [--disk-readonly RAW] [--audio] [--network-shared | --network-socket PATH | --network-user] [--nvram FILE] [--ram-mb 512..2048] [--boot] [--boot-device OF-PATH] [--cd RAW-ISO-OR-RDISK] [--radeon | --radeon-fast] [--vram-mb 128|256] [--radeon-id 4966] [--cpu 750|7400|7447a|7455] [--usb-disk CLONED-RAW] [--input-script FILE] [--agent-socket PRIVATE-PATH] [--shots DIR SECONDS] [--window] [--of NAME=VALUE]... [--boot-cd] [--disk CLONED-RAW] [--overlay] [--usb-save NEW-RAW]\n",
+                     argv[0]);
+             return 2;
+         }
+@@ -3280,13 +3294,25 @@ static int machine(void) {
+     }
+     if (devices_enabled) {
+         ram_hooks.opaque = c;
++        time_t host_time = time(NULL);
++        if (rtc_local) {
++            struct tm local;
++            if (localtime_r(&host_time, &local))
++                host_time += local.tm_gmtoff;
++        }
+         int e = pt_devices_init(&peripherals, (PtRam){ram, guest_ram_bytes, &ram_hooks}, &bus, &pic, &wake, &c->irq,
+-                                disk, audio, now_ns(), (uint32_t)time(NULL));
++                                disk, audio, now_ns(), (uint32_t)host_time);
+         if (e) {
+             errno = e;
+             fatal("device initialization");
+         }
+         peripherals.hid[PT_HID_TABLET].as_mouse = pointer_as_mouse;
++        if (adb_input)
++            pt_adb_init(&peripherals.pmu.adb, 1);
++        if (usb_hub) {
++            pt_usb_hub_init(&peripherals.hub);
++            pt_ohci_hub(&peripherals.usb, &peripherals.hub);
++        }
+         peripherals.classic_low = classic_low;
+         peripherals.classic_opaque = c;
+         peripherals.classic_cursor = classic_cursor;
+diff --git a/src/hid.c b/src/hid.c
+index 0fc736d..ba1b70e 100644
+--- a/src/hid.c
++++ b/src/hid.c
+@@ -423,6 +423,8 @@ int pt_hid_packet(PtHid *h, unsigned ep, unsigned pid, uint8_t *b, unsigned n, u
+     }
+     if (h->phase == 2 && pid == PT_USB_OUT && n == 1) {
+         h->control[0] = b[0];
++        if (pt_env_flag("PT_HID_LOG"))
++            fprintf(stderr, "hid keyboard: lights %x\n", b[0]); /* 1 Num Lock, 2 Caps Lock, 4 Scroll Lock */
+         h->phase = 3;
+         return 1;
+     }
+diff --git a/src/ohci.c b/src/ohci.c
+index 1ce23b4..42e5fdf 100644
+--- a/src/ohci.c
++++ b/src/ohci.c
+@@ -35,8 +35,9 @@ static void nd_ohci_reset(PtOhci *o) {
+      * status change; otherwise Tiger never enumerates the attached HID devices. */
+     int connected = 0;
+     for (unsigned k = 0; k < o->nports; k++) {
+-        o->ports[k] = o->device[k].packet ? 0x10101 : 0x100;
+-        connected |= !!o->device[k].packet;
++        int in = o->device[k].packet && !(o->unplugged >> k & 1);
++        o->ports[k] = in ? 0x10101 : 0x100;
++        connected |= in;
+     }
+     if (connected)
+         o->reg[3] |= 0x40;
+@@ -70,6 +71,25 @@ void pt_ohci_camera(PtOhci *o, const PtUsbDevice *device) {
+     o->device[4] = *device;
+     nd_ohci_reset(o);
+ }
++void pt_ohci_hub(PtOhci *o, PtUsbHub *hub) {
++    hub->child[0] = o->device[0];
++    hub->child[1] = o->device[1];
++    o->device[0] = pt_usb_hub_device(hub);
++    o->device[1] = o->device[2] = (PtUsbDevice){0};
++    o->hub = hub;
++    nd_ohci_reset(o);
++}
++void pt_ohci_plug(PtOhci *o, unsigned k, int in) {
++    if (k >= o->nports || !o->device[k].packet || in == !(o->unplugged >> k & 1))
++        return;
++    o->unplugged ^= 1u << k;
++    o->ports[k] = 0x10000 | (o->ports[k] & 2 ? 0x20000 : 0) | 0x100 | !!in;
++    o->reset_ticks[k] = 0;
++    if (o->default_port == (int)k)
++        o->default_port = -1;
++    o->reg[3] |= 0x40;
++    nd_ohci_irq(o);
++}
+ uint32_t pt_ohci_read(PtOhci *o, unsigned at) {
+     if (at & 3)
+         return 0;
+@@ -174,7 +194,12 @@ int pt_ohci_needs_clock(const PtOhci *o) {
+             return 1;
+     return (o->reg[1] & 0xc0) == 0x80;
+ }
+-static PtUsbDevice *nd_ohci_device(PtOhci *o, unsigned address) {
++static PtUsbDevice *nd_ohci_device(PtOhci *o, unsigned address, int low_speed) {
++    if (o->hub && (o->ports[0] & 3) == 3) { /* behind it, a packet at the wrong speed reaches nobody */
++        PtUsbDevice *d = pt_usb_hub_find(o->hub, address);
++        if (d)
++            return low_speed ? d : NULL;
++    }
+     if (!address) {
+         int k = o->default_port;
+         return k >= 0 && (o->ports[k] & 3) == 3 ? &o->device[k] : NULL;
+@@ -247,7 +272,7 @@ static int nd_ohci_td(PtOhci *o, uint8_t *ed, unsigned *budget) {
+     }
+     if ((n && !a) || (second && !b))
+         return nd_ohci_fault(o);
+-    PtUsbDevice *device = nd_ohci_device(o, info & 127);
++    PtUsbDevice *device = nd_ohci_device(o, info & 127, info >> 13 & 1);
+     uint8_t packet[1024];
+     if (pid != PT_USB_IN && n) {
+         memcpy(packet, a, first);
+@@ -257,7 +282,7 @@ static int nd_ohci_td(PtOhci *o, uint8_t *ed, unsigned *budget) {
+     (*budget)--;
+     int got = device && device->packet
+                       ? device->packet(device->opaque, info >> 7 & 15, pid, packet, n, (uint16_t)o->reg[15])
+-                      : PT_USB_STALL;
++                      : o->hub ? -5 /* nobody there: no answer, not a STALL */ : PT_USB_STALL;
+     if (got == PT_USB_NAK) {
+         o->waiting = 1;
+         return 0;
+@@ -354,6 +379,8 @@ void pt_ohci_frame(PtOhci *o) {
+         }
+     for (unsigned k = 0; k < o->nports; k++)
+         resetting |= o->reset_ticks[k];
++    if (o->hub)
++        resetting |= (unsigned)pt_usb_hub_frame(o->hub);
+     if ((o->reg[1] & 0xc0) != 0x80 || !o->bus_master) {
+         nd_ohci_irq(o);
+         return;
+diff --git a/src/optics/frontend.c b/src/optics/frontend.c
+index 6e7cff7..405004c 100644
+--- a/src/optics/frontend.c
++++ b/src/optics/frontend.c
+@@ -51,12 +51,14 @@ enum {
+     GEN_INT_STATUS = 0x0044,
+     CRTC_STATUS = 0x005c,
+     CRTC_GEN_CNTL = 0x0050,
++    CONFIG_CNTL = 0x00e0,
+     CONFIG_MEMSIZE = 0x00f8,
+     CONFIG_APER_SIZE = 0x0108,
+     MC_FB_LOCATION = 0x0148,
+     MC_AGP_LOCATION = 0x014c,
+     AGP_BASE = 0x0170,
+     AIC_CNTL = 0x01d0,
++    PC_NGUI_CTLSTAT = 0x0184, /* Rage 128 */
+     AIC_PT_BASE = 0x01d8, /* the PCI GART's page table on an R100 (radeon_reg.h); the other cards': PCIGART_PT_BASE */
+     AIC_LO_ADDR = 0x01dc,
+     AIC_HI_ADDR = 0x01e0,
+@@ -66,6 +68,11 @@ enum {
+     CRTC_OFFSET = 0x0224,
+     CRTC_OFFSET_CNTL = 0x0228,
+     CRTC_PITCH = 0x022c,
++    CUR_OFFSET = 0x0260, /* the hardware cursor, the same on the Rage 128 and the Radeon */
++    CUR_HORZ_VERT_POSN = 0x0264,
++    CUR_HORZ_VERT_OFF = 0x0268,
++    CUR_CLR0 = 0x026c,
++    CUR_CLR1 = 0x0270,
+     SURFACE_CNTL = 0x0b00, /* NONSURF_AP0/AP1 byte swapping of CPU aperture accesses: bits 20/21, 22/23 */
+     PCIGART_PT_BASE = 0x0ab0, /* trace: the driver's PCI GART table base; entries are LE page addresses */
+     CP_RB_BASE = 0x0700,
+@@ -93,6 +100,8 @@ enum {
+     SRC_OFFSET = 0x15ac,
+     SRC_PITCH = 0x15b0,
+     SRC_ENDIAN = 0x15d4, /* trace + reference comment: 2D source endian swap, 0 none / 1 16-bit / 2 32-bit */
++    DP_SRC_FRGD_CLR = 0x15d8,
++    DP_SRC_BKGD_CLR = 0x15dc,
+     SCRATCH_REG0 = 0x15e0,
+     SC_LEFT = 0x1640,
+     SC_RIGHT = 0x1644,
+@@ -104,6 +113,8 @@ enum {
+     SC_TOP_LEFT = 0x16ec,
+     SC_BOTTOM_RIGHT = 0x16f0,
+     WAIT_UNTIL = 0x1720,
++    RBBM_GUICNTL = 0x172c,
++    GUI_STAT = 0x1740, /* Rage 128 */
+     REG_BYTES = 0x10000,
+     FRAME_SLOTS = 3,
+     RING_BUDGET = 4096,
+@@ -171,6 +182,7 @@ struct PtRadeon {
+     struct {
+         uint8_t *row;
+         uint32_t offset, pitch, dx, dy, w, h, bytes, at, y, clip, left, top, right, bottom;
++        uint32_t mono, fg, bg, lsb; /* a mono source: 1 transparent, 2 opaque; its colours and its bit order */
+     } hd; /* host-data blit in progress */
+     PtR2Ring ring;
+     int ring_ready, ring_stalled, frame_pending;
+@@ -180,6 +192,7 @@ struct PtRadeon {
+     OpticsCommandStream *stream;
+     OpticsR300State *r300;
+     OpticsR200 *r200; /* PT_RADEON_ID=4966 (--radeon-id): the card is a Radeon 9000, its 3D state is translated (r200.h) */
++    int r128; /* PT_RADEON_ID=5046: a Rage 128 Pro (2D only), the Radeon's 2D engine with other register encodings */
+     OpticsR100 *r100; /* PT_RADEON_ID=5157 or 5144: a Radeon 7500 or the first Radeon; r200 is set too (r100.h) */
+     uint32_t r100_format; /* the VC_FORMAT of the R100 draw packet being run */
+     void *exec; /* executor instance (create/destroy/reset with this device) */
+@@ -855,6 +868,10 @@ static unsigned aperture_xor(const PtRadeon *d, int ap1) {
+     /* A fixed Classic framebuffer still needs its depth's lanes after an ATI reset. */
+     if (!ap1 && d->classic_bytes)
+         return d->classic_bytes - 1;
++    if (d->r128) { /* CONFIG_CNTL: APER_0_ENDIAN bits 0, 1; APER_1_ENDIAN bits 2, 3 (r128_reg.h) */
++        uint32_t e = d->reg[CONFIG_CNTL / 4] >> (ap1 ? 2 : 0) & 3;
++        return e & 2 ? 3 : e & 1;
++    }
+     if (!d->surface_written)
+         return ap1 ? 0 : d->boot_swap;
+     /* A 16-bit display through aperture 1 keeps the swap pt_radeon_display_mode gave it: Tiger's driver then writes
+@@ -924,8 +941,10 @@ static unsigned crtc_bpp(uint32_t gen) {
+ static uint32_t screen_at(void) {
+     static long at = -1;
+     if (at < 0) {
+-        const char *v = getenv("PT_SCREEN_AT");
+-        at = v ? (long)(strtoul(v, NULL, 0) & 0xfffff000u) : 0x8000;
++        const char *v = getenv("PT_SCREEN_AT"), *id = getenv("PT_RADEON_ID");
++        at = v ? (long)(strtoul(v, NULL, 0) & 0xfffff000u)
++             : id && !strcmp(id, "5046") ? 0 /* Ptolemy's display FCode is not for a Rage 128: OpenBIOS's own is at 0 */
++                                         : 0x8000;
+     }
+     return (uint32_t)at;
+ }
+@@ -947,6 +966,8 @@ static void boot_mode(PtRadeon *d, unsigned w, unsigned h, unsigned bpp, unsigne
+      * writes the same setting. Without it, boot pixels would be in the wrong byte order for the native scanout. */
+     d->boot_swap = bpp == 32 ? 3 : bpp == 16 || bpp == 15 ? 1 : 0;
+     d->surface_written = 0; /* in effect until the driver writes SURFACE_CNTL */
++    if (d->r128)
++        d->reg[CONFIG_CNTL / 4] = (d->reg[CONFIG_CNTL / 4] & ~3u) | (bpp == 32 ? 2u : d->boot_swap);
+     /* The register holds the same setting, as it does after the card's own firmware: a driver that reads it, changes
+      * another bit and writes it back keeps the swap. Panther's ATIRadeon9700 does that (setup_R300_internal_space
+      * clears SURF_TRANSLATION_DIS); reading 0 here, it wrote 0, and the scanout turned big-endian under little-endian
+@@ -1055,13 +1076,13 @@ static unsigned dst_bytes(unsigned datatype) {
+ }
+ static int strict(void);
+ /* OPTICS_2D_CONTRACT=1 (development): the 2D engine checks its operands against the acceleration guide's contract. */
+-static int exact_2d(void) {
++static int exact_2d(const PtRadeon *d) {
+     static int on = -1;
+     if (on < 0) {
+         const char *v = getenv("OPTICS_2D_CONTRACT");
+         on = v && atoi(v) != 0;
+     }
+-    return on;
++    return on || d->r128;
+ }
+ /* A 2D operation that was not executed: counted, written to the register log; with OPTICS_STRICT the device fails. */
+ static void blit_refused(PtRadeon *d, const char *reason) {
+@@ -1180,7 +1201,7 @@ static int blit_reference(PtRadeon *d, uint32_t gmc, unsigned bpp, uint32_t w, u
+     size_t row = (size_t)w * bpp, size = row * h;
+     if (w > 0x1fff || h > 0x1fff || size > (32u << 20))
+         return 0;
+-    if (!cp_rectangle && exact_2d() && d->direction_written) { /* DP_CNTL names the corner: move to the top left */
++    if (!cp_rectangle && exact_2d(d) && d->direction_written) { /* DP_CNTL names the corner: move to the top left */
+         if (!(g.direction & 1)) {
+             if (dx + 1 < w || (from_memory && sx + 1 < w))
+                 return 0;
+@@ -1221,7 +1242,7 @@ static int blit_reference(PtRadeon *d, uint32_t gmc, unsigned bpp, uint32_t w, u
+             ok = gpu_copy(d, (uint64_t)soff + (uint64_t)(sy + y) * spitch + (uint64_t)sx * bpp, m + size + y * row,
+                           row, 0);
+     }
+-    ok = ok && !pt_gui2d_write(&g, (PtGui2dMemory){m, 2 * size, !exact_2d()}, DST_HEIGHT_WIDTH, h << 16 | w, &dirty);
++    ok = ok && !pt_gui2d_write(&g, (PtGui2dMemory){m, 2 * size, !exact_2d(d)}, DST_HEIGHT_WIDTH, h << 16 | w, &dirty);
+     for (int y = 0; ok && y < dirty.height; y++) {
+         size_t at = (size_t)(dirty.y + y) * row + (size_t)dirty.x * bpp, n = (size_t)dirty.width * bpp;
+         ok = gpu_copy(d, (uint64_t)doff + (uint64_t)(dy + dirty.y + y) * dpitch + (uint64_t)(dx + dirty.x) * bpp,
+@@ -1242,7 +1263,7 @@ static void blit(PtRadeon *d, int cp_rectangle) {
+     uint32_t hw = d->reg[DST_HEIGHT_WIDTH / 4], dyx = d->reg[DST_Y_X / 4], syx = d->reg[SRC_Y_X / 4];
+     uint32_t h = hw >> 16 & 0x3fff, w = hw & 0x3fff, dy = dyx >> 16 & 0x3fff, dx = dyx & 0x3fff,
+              sy = syx >> 16 & 0x3fff, sx = syx & 0x3fff;
+-    int encoded = cp_rectangle || exact_2d();
++    int encoded = cp_rectangle || exact_2d(d);
+     uint32_t def = d->reg[DEFAULT_PITCH_OFFSET / 4], default_offset = (def & 0x3fffffu) << 10,
+              default_pitch = (def >> 22 & 255) * 64;
+     uint32_t doff = (gmc & 2) ? d->dst_offset
+@@ -1257,6 +1278,8 @@ static void blit(PtRadeon *d, int cp_rectangle) {
+              spitch = (gmc & 1) ? d->src_pitch
+                       : encoded ? default_pitch
+                                 : d->reg[DEFAULT_PITCH / 4];
++    if (d->r128) /* its pitches count pixels */
++        dpitch *= (gmc & 2) ? bpp : 1, spitch *= (gmc & 1) ? bpp : 1;
+     /* CP BITBLT rectangles are logical video pixels, independent of the host-upload swap latch. */
+     if (cp_rectangle)
+         swap = 0;
+@@ -1286,7 +1309,11 @@ static void blit(PtRadeon *d, int cp_rectangle) {
+      * copy left, 0 or 2, both in this byte order ("Show All" and the search field were garbled while 2 reversed
+      * the bytes). Destination clipping (GMC bit 3): SC_TOP_LEFT/SC_BOTTOM_RIGHT, right and bottom exclusive.
+      * 16 bpp: hostdata_word. Unverified at 32 bpp; mono sources (glyph expansion) stay refused. tu-turu-tutu */
+-    if (src_source == 3 && rop == 0xcc && (gmc >> 12 & 3) == 3 && !(gmc & 4) && bpp && w && h) {
++    /* Mono source (GMC datatype 0: 1 foreground, 0 background; 1: 0 leaves the pixel), how XAA drivers draw text: rows
++     * padded to 32 bits. The first pixel is in the word's low byte; in a byte, bit 7, or bit 0 with GMC_BYTE_LSB_TO_MSB
++     * (bit 14). RBBM_GUICNTL HOST_DATA_SWAP is not applied: the register is taken as 0. */
++    unsigned type = gmc >> 12 & 3;
++    if (src_source == 3 && rop == 0xcc && type != 2 && !(gmc & 4) && bpp && w && h) {
+         free(d->hd.row);
+         memset(&d->hd, 0, sizeof d->hd);
+         if (!(d->hd.row = malloc((size_t)w * bpp))) {
+@@ -1301,6 +1328,10 @@ static void blit(PtRadeon *d, int cp_rectangle) {
+         d->hd.w = w;
+         d->hd.h = h;
+         d->hd.bytes = bpp;
++        d->hd.mono = type == 0 ? 2 : type == 1;
++        d->hd.fg = d->reg[DP_SRC_FRGD_CLR / 4];
++        d->hd.bg = d->reg[DP_SRC_BKGD_CLR / 4];
++        d->hd.lsb = gmc >> 14 & 1;
+         if (gmc & 8) {
+             uint32_t tl = d->reg[SC_TOP_LEFT / 4], br = d->reg[SC_BOTTOM_RIGHT / 4];
+             d->hd.clip = 1;
+@@ -1318,7 +1349,7 @@ static void blit(PtRadeon *d, int cp_rectangle) {
+         return;
+     /* Destination clipping (GMC bit 3; Tiger's RV250 driver flushes its screen with it, R72): the rectangle cut to
+      * SC_TOP_LEFT/SC_BOTTOM_RIGHT, right and bottom exclusive, the source moved with it. */
+-    if ((gmc & 8) && !cp_rectangle && !(exact_2d() && d->direction_written)) {
++    if ((gmc & 8) && !cp_rectangle && !(exact_2d(d) && d->direction_written)) {
+         uint32_t tl = d->reg[SC_TOP_LEFT / 4], br = d->reg[SC_BOTTOM_RIGHT / 4];
+         uint32_t l = tl & 0x3fff, t = tl >> 16 & 0x3fff, r = br & 0x3fff, b = br >> 16 & 0x3fff;
+         uint32_t x0 = dx > l ? dx : l, y0 = dy > t ? dy : t, x1 = dx + w < r ? dx + w : r, y1 = dy + h < b ? dy + h : b;
+@@ -1352,10 +1383,11 @@ static void blit(PtRadeon *d, int cp_rectangle) {
+         }
+     }
+     uint32_t direction = d->reg[0x16c0 / 4];
+-    int down = direction & 2, explicit_direction = exact_2d() && d->direction_written && !cp_rectangle;
++    int down = direction & 2, explicit_direction = exact_2d(d) && d->direction_written && !cp_rectangle;
+     if (explicit_direction) {
+-        if (((gmc & 2) && d->reg[DST_PITCH_OFFSET / 4] >> 30) ||
+-            (copy && (gmc & 1) && d->reg[SRC_PITCH_OFFSET / 4] >> 30)) {
++        unsigned tile = d->r128 ? 31 : 30;
++        if (((gmc & 2) && d->reg[DST_PITCH_OFFSET / 4] >> tile) ||
++            (copy && (gmc & 1) && d->reg[SRC_PITCH_OFFSET / 4] >> tile)) {
+             blit_refused(d, "2D tiled layout is not implemented");
+             return;
+         }
+@@ -1454,7 +1486,7 @@ static void blit(PtRadeon *d, int cp_rectangle) {
+             for (uint32_t j = 0; j < w; j++) { /* brush colour is a register value; VRAM pixels are big-endian */
+                 /* A Radeon 9000's fills land little-endian, as its 3D results do: Tiger's RV250 driver clears its colour
+                  * targets with them and reads them back through a swapped region (u399: gl-features' clear colour). */
+-                if (exact_2d() || d->r200)
++                if (exact_2d(d) || d->r200)
+                     for (unsigned byte = 0; byte < bpp; byte++)
+                         tmp[bpp * j + byte] = (uint8_t)(color >> (8 * byte));
+                 else if (bpp == 4) {
+@@ -1484,7 +1516,50 @@ static void blit(PtRadeon *d, int cp_rectangle) {
+ /* At 16 bpp the word's low half is the first pixel (each pixel's bytes as at 8 bpp, high first): Mac OS 9's ATI RAVE
+  * uploads UT's and Terminus's ARGB1555 textures through HOST_DATA (u758zzk3: 128 CPU writes past 8 MiB in a UT run, no
+  * 2D packet), and their texel pairs came out exchanged in VRAM (u753) - the menu text torn, "(" and ")" swapped. */
++static void hostdata_mono(PtRadeon *d, uint32_t v) { /* the next 32 mono pixels of a row */
++    uint32_t x0 = d->hd.dx + d->hd.at, y = d->hd.dy + d->hd.y, n = d->hd.w - d->hd.at < 32 ? d->hd.w - d->hd.at : 32;
++    uint8_t px[32 * 4];
++    uint64_t at = (uint64_t)d->hd.offset + (uint64_t)y * d->hd.pitch;
++    uint32_t a = x0, b = x0 + n;
++    if (d->hd.clip) {
++        a = a < d->hd.left ? d->hd.left : a;
++        b = b > d->hd.right ? d->hd.right : b;
++        if (y < d->hd.top || y >= d->hd.bottom)
++            b = a;
++    }
++    if (a < b) {
++        size_t len = (size_t)(b - a) * d->hd.bytes;
++        int ok = d->hd.mono == 2 || gpu_copy(d, at + (uint64_t)a * d->hd.bytes, px, len, 0);
++        for (uint32_t x = a; x < b; x++) {
++            unsigned i = x - x0, bit = v >> (d->hd.lsb ? i : i ^ 7) & 1;
++            if (bit || d->hd.mono == 2)
++                for (unsigned k = 0; k < d->hd.bytes; k++)
++                    px[(x - a) * d->hd.bytes + k] = (uint8_t)((bit ? d->hd.fg : d->hd.bg) >> (8 * k));
++        }
++        ok = ok && gpu_copy(d, at + (uint64_t)a * d->hd.bytes, px, len, 1);
++        if (!ok) {
++            blit_refused(d, "2D host data destination mapping failed");
++            free(d->hd.row);
++            d->hd.row = NULL;
++            return;
++        }
++        d->stats.blit_bytes += len;
++    }
++    d->hd.at += n;
++    if (d->hd.at < d->hd.w)
++        return;
++    d->hd.at = 0;
++    if (++d->hd.y == d->hd.h) {
++        free(d->hd.row);
++        d->hd.row = NULL;
++        d->stats.blits++;
++    }
++}
+ static void hostdata_word(PtRadeon *d, uint32_t v) { /* the next 4 bytes of a host-data blit's pixel stream (blit) */
++    if (d->hd.mono) {
++        hostdata_mono(d, v);
++        return;
++    }
+     size_t n = (size_t)d->hd.w * d->hd.bytes;
+     for (int k = 0; k < 4 && d->hd.row; k++) {
+         d->hd.row[d->hd.at++] = (uint8_t)(v >> (24 - 8 * (d->hd.bytes == 2 ? k ^ 2 : k)));
+@@ -1813,6 +1888,12 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
+         rb_setup(d);
+         return;
+     }
++    if (d->r128 && (a == SC_BOTTOM_RIGHT || a == 0x16e8 || a == 0x16f4)) /* its scissors include their last row and column */
++        v = ((v >> 16 & 0x3fff) + 1) << 16 | ((v & 0x3fff) + 1);
++    if (d->r128 && a == CONFIG_CNTL && (d->reg[a / 4] ^ v) & 15)
++        view_sync(d, 0, d->vram_bytes); /* the CPU's lanes change */
++    if (a == 0x50 || (a >= CUR_OFFSET && a <= CUR_CLR1))
++        d->vram_writes++; /* the cursor is part of the published frame */
+     if (a >= 0x1400 && a < 0x17c0) { /* state only: without memory the reference engine draws nothing */
+         PtGui2dRect unused;
+         (void)pt_gui2d_write(&d->g2d, (PtGui2dMemory){0}, a, v, &unused);
+@@ -1964,12 +2045,12 @@ static void reg_write(PtRadeon *d, uint32_t a, uint32_t v, int from_cp) {
+         d->src_pitch = v;
+         break;
+     case DST_PITCH_OFFSET:
+-        d->dst_offset = (v & 0x3fffff) << 10;
+-        d->dst_pitch = (v >> 22 & 0xff) * 64;
++        d->dst_offset = d->r128 ? (v & 0x1fffff) << 5 : (v & 0x3fffff) << 10;
++        d->dst_pitch = d->r128 ? (v >> 21 & 0x3ff) * 8 : (v >> 22 & 0xff) * 64;
+         break; /* Unverified: R100 alias */
+     case SRC_PITCH_OFFSET:
+-        d->src_offset = (v & 0x3fffff) << 10;
+-        d->src_pitch = (v >> 22 & 0xff) * 64;
++        d->src_offset = d->r128 ? (v & 0x1fffff) << 5 : (v & 0x3fffff) << 10;
++        d->src_pitch = d->r128 ? (v >> 21 & 0x3ff) * 8 : (v >> 22 & 0xff) * 64;
+         break;
+     case DST_HEIGHT_WIDTH:
+         blit(d, 0);
+@@ -2135,9 +2216,15 @@ static uint32_t reg_read_value(PtRadeon *d, uint32_t a) {
+         if (!d->cp_async && cp_pending(d))
+             cp_run(d, 0); /* a CP thread reports its progress instead */
+         d->stats.rbbm_reads++;
++        if (d->r128)
++            return 0;
+         return cp_busy(d) || (exec_ops.fence && exec_ops.fence(d->exec, d) != OPTICS_FENCE_DONE)
+                        ? 0x80000040u
+                        : 0x40u; /* 64 FIFO entries */
++    case GUI_STAT: /* Rage 128: GUI_ACTIVE and 64 free FIFO entries (r128_reg.h); its RBBM_STATUS does not exist */
++        return d->r128 ? 0x40u : d->reg[a / 4];
++    case PC_NGUI_CTLSTAT: /* Rage 128: the pixel cache's flush is done (PC_BUSY 0) */
++        return d->r128 ? d->reg[a / 4] & 0x7fffffffu : d->reg[a / 4];
+     case WAIT_UNTIL: /* a read: 2D_IDLECLEAN and 3D_IDLECLEAN (bits 16, 17) are status - the engines idle and their
+                       * caches clean - once RBBM_STATUS is idle. ATI's drivers wait for both (disassembled: Leopard's
+                       * ATIRadeon9700 spins up to 1001 polls; Mac OS 9's OpenGL renderer polls 100 times 1 ms apart, so
+@@ -3591,6 +3678,7 @@ int pt_radeon_create(PtRadeon **out, const PtRadeonConfig *c) {
+     d->r300 = optics_r300_state_create(1); /* explicit virtual zero reset of 3D state, not a physical claim */
+     {
+         const char *id = getenv("PT_RADEON_ID");
++        d->r128 = id && !strcmp(id, "5046");
+         int r100 = id && (!strcmp(id, "5157") || !strcmp(id, "5144"));
+         if (id && (r100 || !strcmp(id, "4966")))
+             d->r200 = optics_r200_create();
+@@ -3869,6 +3957,27 @@ static Slot *slot_take(PtRadeon *d) {
+     pthread_mutex_unlock(&d->frame_lock);
+     return best;
+ }
++/* The mono hardware cursor (CRTC_GEN_CNTL bit 16, mode 0) over a copied 32-bit frame: 64 rows of 64 AND and 64 XOR bits,
++ * the leftmost in bit 7 of the first byte. AND 0: CUR_CLR0 or, with XOR 1, CUR_CLR1; AND 1: the screen, with XOR 1
++ * inverted. CUR_HORZ_VERT_OFF hides columns on the left and says how many rows CUR_OFFSET has skipped. */
++static int cursor_on(const PtRadeon *d) {
++    uint32_t gen = d->reg[CRTC_GEN_CNTL / 4];
++    return (gen >> 16 & 1) && !(d->r128 ? gen >> 17 & 7 : gen >> 20 & 7);
++}
++static void cursor_draw(const PtRadeon *d, uint8_t *pixels, uint32_t w, uint32_t h, uint32_t line) {
++    uint32_t at = d->reg[CUR_OFFSET / 4] & 0x07fffff0, pos = d->reg[CUR_HORZ_VERT_POSN / 4],
++             off = d->reg[CUR_HORZ_VERT_OFF / 4], x0 = pos >> 16 & 0x3fff, y0 = pos & 0x3fff, skip = off >> 16 & 63;
++    for (uint32_t row = 0; row < 64 - (off & 63) && y0 + row < h && (uint64_t)at + 16 * row + 16 <= d->vram_bytes; row++) {
++        const uint8_t *m = d->vram + at + 16 * row;
++        for (uint32_t i = skip; i < 64 && x0 + i - skip < w; i++) {
++            int and = m[i / 8] >> (7 - i % 8) & 1, xor = m[8 + i / 8] >> (7 - i % 8) & 1;
++            uint8_t *p = pixels + (size_t)(y0 + row) * line + 4 * (size_t)(x0 + i - skip);
++            uint32_t c = d->reg[(xor ? CUR_CLR1 : CUR_CLR0) / 4];
++            for (unsigned k = 0; k < 3 && !(and && !xor); k++)
++                p[k] = and ? (uint8_t)~p[k] : (uint8_t)(c >> (8 * k));
++        }
++    }
++}
+ /* force: a pixel copy now (CPU-owner screenshots), materializing GPU-owned scanout bytes if needed. Returns 1 when a
+  * frame was published, -1 while a native frame is in flight (retry at the next service tick). */
+ static int publish_scanout(PtRadeon *d, int force) {
+@@ -3884,7 +3993,7 @@ static int publish_scanout(PtRadeon *d, int force) {
+     uint32_t mode[5] = {offset, w, h, bpp, line};
+     void *native = NULL, *texture = NULL;
+     int kind = OPTICS_FRAME_NONE;
+-    if (!monitor && !force && exec_ops.frame && bpp == 32)
++    if (!monitor && !force && exec_ops.frame && bpp == 32 && !cursor_on(d))
+         kind = exec_ops.frame(d->exec, d, offset, w, h, line, &native, &texture);
+     if (kind == OPTICS_FRAME_PENDING)
+         return -1;
+@@ -3931,6 +4040,8 @@ static int publish_scanout(PtRadeon *d, int force) {
+             s->capacity = need;
+         }
+         memcpy(s->bytes, monitor ? monitor : d->vram + offset, (size_t)line * h);
++        if (!monitor && bpp == 32 && cursor_on(d) && !view_sync(d, d->reg[CUR_OFFSET / 4] & 0x07fffff0, 1024))
++            cursor_draw(d, s->bytes, w, h, line);
+         r.metal_buffer = s->handle;
+         r.pixels = s->bytes;
+         d->published_writes = d->vram_writes;
+diff --git a/src/pmu.c b/src/pmu.c
+index e5a9627..42e12ca 100644
+--- a/src/pmu.c
++++ b/src/pmu.c
+@@ -4,7 +4,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ /* W65C22 register behavior; PMU wire commands follow the published PMU client
+- * definitions. No physical battery, ADB peripheral or I2C target is fabricated. */
++ * definitions. No physical battery or I2C target is fabricated; ADB devices only when the machine asks (adb.h). */
+ enum {
+     ND_B,
+     ND_A,
+@@ -43,6 +43,39 @@ static void nd_pmu_irq(PtPmu *p) {
+     if (p->gpio)
+         pt_gpio_input(p->gpio, 1, !(p->intbits & p->intmask));
+ }
++/* The PMU's interrupt line also goes to the VIA's CB1; guests that use the ADB wait for that flag. */
++static void nd_pmu_attention(PtPmu *p) {
++    int raised = p->adb.attached && (p->intbits & p->intmask);
++    if (raised && !p->adb_raised)
++        p->via[ND_IFR] |= 0x10;
++    p->adb_raised = raised;
++}
++static void nd_pmu_adb(PtPmu *p) {
++    unsigned n = p->received;
++    if (n >= 4 && !p->input[0] && p->input[1] == 0x86) { /* automatic polling: the mask of addresses */
++        p->adb_mask = (uint16_t)pt_read_be(p->input + 2, 2);
++        p->adb_at = p->now + 11000000;
++        return;
++    }
++    if (n < 3)
++        return;
++    unsigned data = p->input[2] > n - 3 ? n - 3 : p->input[2];
++    uint8_t command[9] = {p->input[0]};
++    memcpy(command + 1, p->input + 3, data > 8 ? 8 : data);
++    p->adb_reply[0] = p->input[0];
++    p->adb_size = 1 + pt_adb_command(&p->adb, command, 1 + (data > 8 ? 8 : data), p->adb_reply + 1);
++    p->intbits = (uint8_t)((p->intbits & ~4u) | 0x10);
++}
++static void nd_pmu_adb_poll(PtPmu *p) {
++    if (!p->adb_mask || p->state || p->intbits & 0x10 || p->now < p->adb_at || !pt_adb_waiting(&p->adb))
++        return;
++    unsigned size = pt_adb_poll(&p->adb, p->adb_mask, &p->adb_reply[0], p->adb_reply + 1);
++    p->adb_at = p->now + 11000000;
++    if (size) {
++        p->adb_size = 1 + size;
++        p->intbits |= 0x14;
++    }
++}
+ void pt_gpio_init(PtGpio *g, void (*irq)(void *, unsigned, int), void *opaque) {
+     memset(g, 0, sizeof *g);
+     g->irq = irq;
+@@ -138,9 +171,13 @@ static void nd_pmu_reply(PtPmu *p) {
+         p->reply_size = 1;
+         break;
+     case 0x20:
+-        p->intbits |= 0x10;
+-        break; /* Complete an ADB transaction with no peripheral data. */
++        if (p->adb.attached)
++            nd_pmu_adb(p);
++        else
++            p->intbits |= 0x10; /* Complete an ADB transaction with no peripheral data. */
++        break;
+     case 0x21:
++        p->adb_mask = 0;
+         break;
+     case 0x30:
+         p->rtc_base = (uint32_t)pt_read_be(p->input, 4);
+@@ -191,6 +228,10 @@ static void nd_pmu_reply(PtPmu *p) {
+         p->reply_size = 1;
+         if (p->intbits & 0x10)
+             p->reply_size = 3;
++        if (p->adb.attached && p->intbits & 0x10) {
++            memcpy(r + 1, p->adb_reply, p->adb_size);
++            p->reply_size = 1 + p->adb_size;
++        }
+         p->intbits = 0;
+         break;
+     case 0x7e:
+@@ -273,6 +314,7 @@ ready:
+             fprintf(stderr, " %02x", r[k]);
+         fprintf(stderr, "%s\n", p->unknown[p->cmd >> 3] & (1u << (p->cmd & 7)) ? " (unhandled)" : "");
+     }
++    nd_pmu_attention(p);
+     nd_pmu_irq(p);
+ }
+ /* A new PMU command byte arrived: resets the transfer and learns how many argument bytes follow. */
+@@ -372,6 +414,8 @@ void pt_pmu_service(PtPmu *p, uint64_t now) {
+                 t->armed = 0;
+         }
+     }
++    nd_pmu_adb_poll(p);
++    nd_pmu_attention(p);
+     nd_pmu_irq(p);
+ }
+ uint64_t pt_pmu_deadline(PtPmu *p) {
+@@ -379,6 +423,11 @@ uint64_t pt_pmu_deadline(PtPmu *p) {
+     for (unsigned i = 0; i < 2; i++)
+         if (p->timer[i].armed && p->timer[i].next < at)
+             at = p->timer[i].next;
++    if (p->adb_mask && !(p->intbits & 0x10) && pt_adb_waiting(&p->adb)) {
++        uint64_t poll = p->adb_at > p->now ? p->adb_at : p->now + 1000000;
++        if (poll < at)
++            at = poll;
++    }
+     return at;
+ }
+ void pt_pmu_init(PtPmu *p, PtGpio *gpio, uint64_t now, uint32_t seconds, void (*irq)(void *, int), void *opaque) {
+diff --git a/src/stand_window_macos.m b/src/stand_window_macos.m
+index 8da9c10..4d977f7 100644
+--- a/src/stand_window_macos.m
++++ b/src/stand_window_macos.m
+@@ -2,6 +2,7 @@
+  * Window for the standalone board. AppKit owns the main thread; the machine (HVF vCPU,
+  * devices) runs on its own thread. The frame is drawn by Metal straight from VRAM (no CPU copy): a fragment
+  * shader decodes the VBE mode (8 bpp via DAC palette, 15/16/24/32 bpp, either byte order). */
++#include <mach-o/dyld.h> // _NSGetExecutablePath
+ #import "pt_localization.h"
+ #import "guest_window_macos.h"
+ #import "../guest/agent/about.h" /* About Ptolemy, with its puzzle; shared with the launcher and Ptolemy Tools */
+diff --git a/src/usb_hub.c b/src/usb_hub.c
+new file mode 100644
+index 0000000..e2a36f2
+--- /dev/null
++++ b/src/usb_hub.c
+@@ -0,0 +1,163 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "usb_hub.h"
++#include <string.h>
++/* USB 1.1 chapter 11, the part that a host's hub driver uses. */
++enum { CONNECTED = 1, ENABLED = 2, RESETTING = 0x10, POWERED = 0x100, LOW_SPEED = 0x200 };
++enum { C_CONNECTED = 1, C_ENABLED = 2, C_RESET = 0x10 };
++static void nd_hub_reset(void *p) {
++    PtUsbHub *h = p;
++    h->address = h->configuration = 0;
++    h->phase = 0;
++    h->default_port = -1;
++    memset(h->status, 0, sizeof h->status);
++    memset(h->change, 0, sizeof h->change);
++    memset(h->reset_ticks, 0, sizeof h->reset_ticks);
++}
++static unsigned nd_hub_address(void *p) {
++    return ((PtUsbHub *)p)->address;
++}
++static void connection(PtUsbHub *h, unsigned k) {
++    int in = h->plugged[k] && h->child[k].packet;
++    h->status[k] = (uint16_t)(in ? POWERED | CONNECTED | LOW_SPEED : POWERED);
++    h->reset_ticks[k] = 0;
++}
++static int port_feature(PtUsbHub *h, int set, unsigned feature, unsigned k) {
++    if (feature >= 16 && feature <= 20 && !set)
++        h->change[k] &= (uint16_t)~(1u << (feature - 16));
++    else if (feature == 8 && set) {
++        if (!(h->status[k] & POWERED)) {
++            connection(h, k);
++            if (h->status[k] & CONNECTED)
++                h->change[k] |= C_CONNECTED;
++        }
++    } else if (feature == 8)
++        h->status[k] = 0;
++    else if (feature == 4 && set) {
++        if (h->status[k] & CONNECTED) {
++            h->status[k] = (uint16_t)((h->status[k] & ~ENABLED) | RESETTING);
++            h->reset_ticks[k] = 10;
++        }
++    } else if (feature == 1 && !set)
++        h->status[k] &= (uint16_t)~ENABLED;
++    else
++        return -1;
++    return 0;
++}
++static int nd_hub_setup(PtUsbHub *h, const uint8_t *s) {
++    static const uint8_t device[] = {18, 1, 0x10, 1, 9, 0, 0, 8, 0xac, 5, 1, 0x10, 0, 1, 0, 0, 0, 1};
++    static const uint8_t config[] = {9, 2, 25, 0, 1, 1, 0, 0xa0, 50, 9, 4, 0, 0, 1, 9, 0, 0, 0, 7, 5, 0x81, 3, 1, 0, 255};
++    static const uint8_t hub[] = {9, 0x29, PT_USB_HUB_PORTS, 0x0d, 0, 50, 100, 2, 0xff};
++    unsigned type = s[0], req = s[1], value = s[2] | s[3] << 8, index = s[4] | s[5] << 8, length = s[6] | s[7] << 8;
++    const uint8_t *from = NULL;
++    memcpy(h->setup, s, 8);
++    memset(h->control, 0, sizeof h->control);
++    h->length = h->position = 0;
++    if (type == 0x80 && req == 6 && value == 0x100)
++        from = device, h->length = sizeof device;
++    else if (type == 0x80 && req == 6 && value == 0x200)
++        from = config, h->length = sizeof config;
++    else if (type == 0xa0 && req == 6 && (value >> 8 == 0x29 || !value))
++        from = hub, h->length = sizeof hub;
++    else if (type == 0 && req == 5 && value < 128) { /* at the status stage */
++    } else if (type == 0 && req == 9 && value <= 1) {
++    } else if ((type == 0xa0 || type == 0x80) && req == 0)
++        h->length = type == 0xa0 ? 4 : 2;
++    else if (type == 0xa3 && req == 0 && index >= 1 && index <= PT_USB_HUB_PORTS && h->configuration) {
++        h->control[0] = (uint8_t)h->status[index - 1];
++        h->control[1] = (uint8_t)(h->status[index - 1] >> 8);
++        h->control[2] = (uint8_t)h->change[index - 1];
++        h->length = 4;
++    } else if (type == 0x23 && (req == 1 || req == 3) && index >= 1 && index <= PT_USB_HUB_PORTS && h->configuration) {
++        if (port_feature(h, req == 3, value, index - 1))
++            return -1;
++    } else if (type == 0x20 && req == 1 && value < 2) {
++    } else
++        return -1;
++    if (from)
++        memcpy(h->control, from, h->length);
++    if (h->length > length)
++        h->length = length;
++    h->phase = type & 128 ? 1 : 3;
++    return 0;
++}
++static int nd_hub_packet(void *p, unsigned ep, unsigned pid, uint8_t *b, unsigned n, uint16_t frame) {
++    PtUsbHub *h = p;
++    (void)frame;
++    if (ep == 1 && pid == PT_USB_IN && h->configuration) {
++        unsigned map = 0;
++        for (unsigned k = 0; k < PT_USB_HUB_PORTS; k++)
++            map |= !!h->change[k] << (k + 1);
++        if (!map)
++            return PT_USB_NAK;
++        if (!n)
++            return PT_USB_STALL;
++        b[0] = (uint8_t)map;
++        return 1;
++    }
++    if (ep)
++        return PT_USB_STALL;
++    if (pid == PT_USB_SETUP) {
++        h->phase = 0;
++        return n == 8 && !nd_hub_setup(h, b) ? 8 : PT_USB_STALL;
++    }
++    if (h->phase == 1 && pid == PT_USB_IN) {
++        unsigned got = h->length - h->position;
++        got = got > n ? n : got;
++        got = got > 8 ? 8 : got;
++        memcpy(b, h->control + h->position, got);
++        h->position += got;
++        return (int)got;
++    }
++    if (h->phase == 1 && pid == PT_USB_OUT && !n) {
++        h->phase = 0;
++        return 0;
++    }
++    if (h->phase == 3 && pid == PT_USB_IN) {
++        if (!h->setup[0] && h->setup[1] == 5)
++            h->address = h->setup[2];
++        if (!h->setup[0] && h->setup[1] == 9)
++            h->configuration = h->setup[2];
++        h->phase = 0;
++        return 0;
++    }
++    return PT_USB_STALL;
++}
++void pt_usb_hub_init(PtUsbHub *h) {
++    memset(h, 0, sizeof *h);
++    memset(h->plugged, 1, sizeof h->plugged);
++    nd_hub_reset(h);
++}
++PtUsbDevice pt_usb_hub_device(PtUsbHub *h) {
++    return (PtUsbDevice){h, nd_hub_reset, nd_hub_address, nd_hub_packet};
++}
++void pt_usb_hub_plug(PtUsbHub *h, unsigned k, int in) {
++    if (k >= PT_USB_HUB_PORTS || h->plugged[k] == !!in)
++        return;
++    h->plugged[k] = !!in;
++    if (h->status[k] & POWERED) {
++        if (h->status[k] & ENABLED)
++            h->change[k] |= C_ENABLED;
++        connection(h, k);
++        h->change[k] |= C_CONNECTED;
++    }
++}
++int pt_usb_hub_frame(PtUsbHub *h) {
++    int busy = 0;
++    for (unsigned k = 0; k < PT_USB_HUB_PORTS; k++)
++        if (h->reset_ticks[k] && --h->reset_ticks[k])
++            busy = 1;
++        else if (h->status[k] & RESETTING) {
++            h->status[k] = (uint16_t)((h->status[k] & ~RESETTING) | ENABLED);
++            h->change[k] |= C_RESET;
++            h->default_port = (int)k;
++            h->child[k].reset(h->child[k].opaque);
++        }
++    return busy;
++}
++PtUsbDevice *pt_usb_hub_find(PtUsbHub *h, unsigned address) {
++    for (unsigned k = 0; k < PT_USB_HUB_PORTS; k++)
++        if ((h->status[k] & (CONNECTED | ENABLED)) == (CONNECTED | ENABLED) &&
++            (address || h->default_port == (int)k) && h->child[k].address(h->child[k].opaque) == address)
++            return &h->child[k];
++    return NULL;
++}
+diff --git a/tests/adb.c b/tests/adb.c
+new file mode 100644
+index 0000000..40ec573
+--- /dev/null
++++ b/tests/adb.c
+@@ -0,0 +1,104 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later
++ * The ADB keyboard and mouse through the PMU's wire protocol, as Mac drivers use it. */
++#include "pmu.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++enum { B = 0, DDRB = 2, SR = 10, ACR = 11, IFR = 13 };
++static PtPmu p;
++static PtGpio gpio;
++static uint64_t now;
++static void wr(unsigned r, unsigned v) { pt_pmu_write(&p, r * 512, (uint8_t)v, ++now); }
++static uint8_t byte(unsigned value, int output) {
++    wr(ACR, output ? 0x1c : 0x0c);
++    if (output)
++        wr(SR, value);
++    wr(B, 8);
++    uint8_t r = pt_pmu_read(&p, SR * 512, ++now);
++    wr(B, 24);
++    return r;
++}
++static void send(const uint8_t *in, unsigned n) { /* 20h: a count, then the bytes */
++    byte(0x20, 1);
++    byte(n, 1);
++    for (unsigned k = 0; k < n; k++)
++        byte(in[k], 1);
++}
++static unsigned interrupt(uint8_t *r) { /* 78h: a count, then the interrupt bits and their data */
++    byte(0x78, 1);
++    unsigned n = byte(0, 0);
++    for (unsigned k = 0; k < n; k++)
++        r[k] = byte(0, 0);
++    return n;
++}
++static void expect(unsigned got, const uint8_t *r, unsigned n, const char *want) {
++    assert(got == n && !memcmp(r, want, n));
++}
++int main(void) {
++    uint8_t r[32];
++    now = 1000;
++    pt_gpio_init(&gpio, NULL, NULL);
++    pt_pmu_init(&p, &gpio, now, 0, NULL, NULL);
++    wr(DDRB, 16);
++    byte(0x70, 1);
++    byte(0x10, 1); /* interrupt mask: ADB only */
++    /* Without devices the PMU answers as before: three bytes. */
++    send((uint8_t[]){0x2f, 0, 0}, 3);
++    expect(interrupt(r), r, 3, "\x10\0\0");
++    pt_adb_init(&p.adb, 1);
++    /* Talk register 3: the devices at their default addresses; none at address 4. CB1 tells the VIA. */
++    wr(IFR, 0x7f);
++    send((uint8_t[]){0x2f, 0, 0}, 3);
++    assert(pt_pmu_read(&p, IFR * 512, ++now) & 0x10);
++    expect(interrupt(r), r, 4, "\x10\x2f\x62\x02");
++    send((uint8_t[]){0x3f, 0, 0}, 3);
++    expect(interrupt(r), r, 4, "\x10\x3f\x63\x01");
++    send((uint8_t[]){0x4f, 0, 0}, 3);
++    expect(interrupt(r), r, 2, "\x10\x4f");
++    /* Listen register 3: extended keyboard protocol. */
++    send((uint8_t[]){0x2b, 0, 2, 0x62, 3}, 5);
++    expect(interrupt(r), r, 2, "\x10\x2b");
++    send((uint8_t[]){0x2f, 0, 0}, 3);
++    expect(interrupt(r), r, 4, "\x10\x2f\x62\x03");
++    /* Keys by Talk register 0: A down and up, then nothing. A repeat of the same state is not sent. */
++    pt_adb_key(&p.adb, 4, 1);
++    pt_adb_key(&p.adb, 4, 1);
++    pt_adb_key(&p.adb, 4, 0);
++    pt_adb_key(&p.adb, 0x28, 1);
++    send((uint8_t[]){0x2c, 0, 0}, 3);
++    expect(interrupt(r), r, 4, "\x10\x2c\x00\x80");
++    send((uint8_t[]){0x2c, 0, 0}, 3);
++    expect(interrupt(r), r, 4, "\x10\x2c\x24\xff");
++    send((uint8_t[]){0x2c, 0, 0}, 3);
++    expect(interrupt(r), r, 2, "\x10\x2c");
++    /* Automatic polling of addresses 2 and 3: nothing until there is input, then interrupt bits 14h, 11 ms apart. */
++    send((uint8_t[]){0, 0x86, 0, 0x0c}, 4);
++    now += 20000000;
++    pt_pmu_service(&p, now);
++    assert(!(p.intbits & 0x10));
++    pt_adb_relative(&p.adb, 1, 100, -3);
++    assert(pt_pmu_deadline(&p) <= now + 1000000);
++    pt_pmu_service(&p, ++now);
++    expect(interrupt(r), r, 4, "\x14\x3c\x7d\xbf"); /* button down, dy -3, dx 63 */
++    pt_pmu_service(&p, ++now);
++    assert(!(p.intbits & 0x10));
++    now += 11000000;
++    pt_pmu_service(&p, now);
++    expect(interrupt(r), r, 4, "\x14\x3c\x00\xa5"); /* the other 37 */
++    assert(!pt_adb_waiting(&p.adb));
++    /* An absolute position moves by the difference; letting go releases the button and the key. */
++    pt_adb_absolute(&p.adb, 0, 16384, 16384, 1024, 768);
++    pt_adb_absolute(&p.adb, 2, 16384 + 320, 16384, 1024, 768);
++    send((uint8_t[]){0x3c, 0, 0}, 3);
++    expect(interrupt(r), r, 4, "\x10\x3c\x80\x0a");
++    pt_adb_release(&p.adb);
++    send((uint8_t[]){0x2c, 0, 0}, 3);
++    expect(interrupt(r), r, 4, "\x10\x2c\xa4\xff");
++    /* SendReset returns the default handler. */
++    send((uint8_t[]){0, 0, 0}, 3);
++    (void)interrupt(r);
++    send((uint8_t[]){0x2f, 0, 0}, 3);
++    expect(interrupt(r), r, 4, "\x10\x2f\x62\x02");
++    assert(!p.protocol_errors);
++    puts("ADB keyboard and mouse behind the PMU: PASS");
++}
+diff --git a/tests/g4-system.c b/tests/g4-system.c
+index d818cd2..0c8370d 100644
+--- a/tests/g4-system.c
++++ b/tests/g4-system.c
+@@ -26,6 +26,11 @@ static void le_step(CPU *c, uint32_t in) {
+     (void)interp_step(c);
+     assert(c->pc == 0x104);
+ }
++static void le_rfi(CPU *c) {
++    wbe32(c->mem + 0x104, 19u << 26 | 50 << 1);
++    c->pc = 0x100;
++    (void)interp_step(c);
++}
+ static void little_endian(void) {
+     CPU *c = calloc(1, sizeof *c);
+     assert(c);
+@@ -72,6 +77,19 @@ static void little_endian(void) {
+     wbe32(c->mem + 0x100, 0x7fe00008);
+     (void)interp_step(c);
+     assert(c->pc == 0x700 && !(c->msr & MSR_LE) && c->spr[SPR_SRR1] & MSR_LE);
++    /* MSR[ILE] is not in SRR1: rfi leaves it as it is (Windows NT takes every exception with ILE set). */
++    c->msr = MSR_LE | MSR_ILE | MSR_ME;
++    wbe32(c->mem + 0x100, 31u << 26 | 31u << 21 | 4 << 1);
++    c->pc = 0x104; /* tw 31,0,0 */
++    (void)interp_step(c);
++    assert(c->pc == 0x700 && c->msr == (MSR_LE | MSR_ILE | MSR_ME) && !(c->spr[SPR_SRR1] & MSR_ILE));
++    c->spr[SPR_SRR0] = 0x2000;
++    le_rfi(c);
++    assert(c->pc == 0x2000 && c->msr == (MSR_LE | MSR_ILE | MSR_ME));
++    c->msr = MSR_LE; /* and rfi does not turn it on either */
++    c->spr[SPR_SRR1] = MSR_LE | MSR_ILE;
++    le_rfi(c);
++    assert(c->msr == MSR_LE);
+     free(c->mem);
+     free(c);
+ }
+diff --git a/tests/optics-rage128.c b/tests/optics-rage128.c
+new file mode 100644
+index 0000000..cd6ad78
+--- /dev/null
++++ b/tests/optics-rage128.c
+@@ -0,0 +1,141 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* The 2D contract that the Windows NT display driver relies on, on a Radeon 9000 (with OPTICS_2D_CONTRACT=1: DP_CNTL is obeyed) and (argument "r128") on a Rage 128:
++ * a solid fill, an overlapping copy from each corner, mono host data (transparent, opaque, clipped, both bit orders) and
++ * the mono hardware cursor in the published frame. The two differ in PITCH_OFFSET, in the scissor's last row and
++ * column and in the busy register. */
++#include "frontend.h"
++#include <assert.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++enum { W = 640, H = 480, AT = 0x8000, CUR = 0x200000 };
++static int r128;
++static uint32_t model[W * H], got[W * H];
++static void wr(PtRadeon *d, unsigned a, uint32_t v) {
++    uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
++    assert(!pt_radeon_mmio(d, a, b, 4, 1));
++}
++static uint32_t rd(PtRadeon *d, unsigned a) {
++    uint8_t b[4];
++    assert(!pt_radeon_mmio(d, a, b, 4, 0));
++    return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24;
++}
++static void check(PtRadeon *d, const char *what) {
++    assert(optics_frontend_gpu_read(d, AT, got, sizeof got));
++    for (int i = 0; i < W * H; i++)
++        if (got[i] != model[i]) {
++            printf("%s: at %d,%d %08x, not %08x\n", what, i % W, i / W, got[i], model[i]);
++            exit(1);
++        }
++}
++static void gmc(PtRadeon *d, uint32_t v) {
++    wr(d, 0x146c, v | 1 | 2 | 6 << 8 | 1u << 28 | 1u << 30);
++}
++static void fill(PtRadeon *d, int x, int y, int w, int h, uint32_t c) {
++    gmc(d, 13 << 4 | 3 << 12 | 0xf0 << 16 | 2 << 24);
++    wr(d, 0x147c, c);
++    wr(d, 0x16c0, 3);
++    wr(d, 0x1438, y << 16 | x);
++    wr(d, 0x143c, h << 16 | w);
++    for (int j = y; j < y + h; j++)
++        for (int i = x; i < x + w; i++)
++            model[j * W + i] = c;
++}
++static void copy(PtRadeon *d, int sx, int sy, int x, int y, int w, int h) {
++    static uint32_t old[W * H];
++    int right = sx < x, down = sy < y;
++    gmc(d, 15 << 4 | 3 << 12 | 0xcc << 16 | 2 << 24);
++    wr(d, 0x16c0, (right ? 0 : 1) | (down ? 0 : 2));
++    wr(d, 0x1434, (sy + (down ? h - 1 : 0)) << 16 | (sx + (right ? w - 1 : 0)));
++    wr(d, 0x1438, (y + (down ? h - 1 : 0)) << 16 | (x + (right ? w - 1 : 0)));
++    wr(d, 0x143c, h << 16 | w);
++    memcpy(old, model, sizeof old);
++    for (int j = 0; j < h; j++)
++        memcpy(model + (y + j) * W + x, old + (sy + j) * W + sx, 4 * (size_t)w);
++}
++static void mono(PtRadeon *d, int x, int y, int w, int h, int opaque, int lsb, int left, int right) {
++    gmc(d, 8 | 15 << 4 | (opaque ? 0 : 1) << 12 | (uint32_t)lsb << 14 | 0xcc << 16 | 3 << 24);
++    wr(d, 0x16c0, 3);
++    wr(d, 0x15d8, 0x112233);
++    wr(d, 0x15dc, 0x445566);
++    wr(d, 0x16ec, (uint32_t)y << 16 | (uint32_t)left);
++    wr(d, 0x16f0, r128 ? (uint32_t)(y + h - 1) << 16 | (uint32_t)(right - 1) : (uint32_t)(y + h) << 16 | (uint32_t)right);
++    wr(d, 0x1438, y << 16 | x);
++    wr(d, 0x143c, h << 16 | w);
++    uint32_t seed = 0x9e3779b9;
++    for (int j = 0; j < h; j++)
++        for (int k = 0; k < w; k += 32) {
++            seed = seed * 1664525 + 1013904223;
++            wr(d, 0x17c0 + 4 * ((unsigned)(j + k / 32) % 8), seed);
++            for (int i = k; i < k + 32 && i < w; i++) {
++                int bit = seed >> (lsb ? i - k : (i - k) ^ 7) & 1;
++                if (x + i >= left && x + i < right && (bit || opaque))
++                    model[(y + j) * W + x + i] = bit ? 0x112233 : 0x445566;
++            }
++        }
++}
++int main(int argc, char **argv) {
++    static uint8_t ram[16384];
++    r128 = argc > 1 && !strcmp(argv[1], "r128");
++    setenv("PT_RADEON_ID", r128 ? "5046" : "4966", 1);
++    setenv("PT_SCREEN_AT", "0x8000", 1); /* AT, for both: a Rage 128's screen is at 0 by default */
++    PtRadeonConfig c = {.ram = {ram, sizeof ram, NULL}, .width = W, .height = H};
++    PtRadeon *d;
++    assert(!pt_radeon_create(&d, &c));
++    uint32_t pitch_offset = r128 ? W / 8 << 21 | AT >> 5 : W * 4 / 64 << 22 | AT >> 10;
++    wr(d, 0x142c, pitch_offset);
++    wr(d, 0x1428, pitch_offset);
++    fill(d, 0, 0, W, H, 0x008080);
++    fill(d, 10, 20, 300, 100, 0xc0c0c0);
++    for (int i = 0; i < 40; i++)
++        fill(d, 15 + 7 * i, 22 + 2 * i, 5, 9, 0x10307u * (unsigned)i);
++    check(d, "fill");
++    copy(d, 10, 20, 23, 31, 300, 100);
++    check(d, "copy right, down");
++    copy(d, 23, 31, 10, 20, 300, 100);
++    check(d, "copy left, up");
++    copy(d, 10, 20, 17, 15, 300, 100);
++    check(d, "copy right, up");
++    copy(d, 17, 15, 9, 33, 300, 100);
++    check(d, "copy left, down");
++    mono(d, 50, 200, 96, 13, 0, 1, 50, 139);
++    check(d, "transparent text");
++    mono(d, 51, 230, 64, 11, 1, 1, 60, 111);
++    check(d, "opaque text");
++    mono(d, 51, 250, 70, 5, 1, 0, 51, 121);
++    check(d, "opaque text, bit 7 first");
++    assert(r128 ? (rd(d, 0x1740) & 0xfff) >= 64 && !(rd(d, 0x1740) >> 31) && !(rd(d, 0x184) >> 31)
++                : (rd(d, 0x0e40) & 0x7f) >= 64 && !(rd(d, 0x0e40) >> 31));
++    /* The cursor at 100,90 with its first 3 columns and 2 rows cut: opaque clr0, opaque clr1, inverted, clear. */
++    uint8_t shape[1024];
++    memset(shape, 0xff, sizeof shape);
++    for (int y = 0; y < 64; y++) {
++        memset(shape + 16 * y + 8, 0, 8);
++        shape[16 * y] = 0x0f;     /* pixels 0-3 opaque */
++        shape[16 * y + 8] = 0x3c; /* 2, 3: clr1; 4, 5: inverted */
++    }
++    assert(optics_frontend_gpu_write(d, CUR, shape, sizeof shape));
++    wr(d, 0x26c, 0x0000ff);
++    wr(d, 0x270, 0xffff00);
++    wr(d, 0x260, CUR + 2 * 16);
++    wr(d, 0x268, 1u << 31 | 1 << 16 | 2);
++    wr(d, 0x264, 100 << 16 | 90);
++    wr(d, 0x50, rd(d, 0x50) | 1 << 16);
++    PtRadeonFrame f;
++    (void)pt_radeon_service(d, 1000000000);
++    assert(pt_radeon_frame_acquire(d, &f) && f.width == W && f.height == H && f.bpp == 32 && !f.big_endian);
++    for (int y = 0; y < H; y++)
++        for (int x = 0; x < W; x++) {
++            uint32_t v, want = model[y * W + x];
++            memcpy(&v, (const uint8_t *)f.pixels + (size_t)y * f.line + 4 * (size_t)x, 4);
++            if (y >= 90 && y < 90 + 62 && x >= 100 && x < 105)
++                want = x == 100 ? 0x0000ff : x < 103 ? 0xffff00 : ~want & 0xffffff;
++            if ((v & 0xffffff) != (want & 0xffffff)) {
++                printf("cursor: at %d,%d %06x, not %06x\n", x, y, v & 0xffffff, want & 0xffffff);
++                return 1;
++            }
++        }
++    pt_radeon_frame_release(d, &f);
++    pt_radeon_close(d);
++    printf("optics-rage128 (%s): PASS\n", r128 ? "Rage 128" : "Radeon 9000");
++}
+diff --git a/tests/usb-hub.c b/tests/usb-hub.c
+new file mode 100644
+index 0000000..204a05e
+--- /dev/null
++++ b/tests/usb-hub.c
+@@ -0,0 +1,78 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* The keyboard's hub as a host's hub driver sees it: power, connect, reset, who answers, plugging, and the low-speed rule.
++ * cc -Iinclude tests/usb-hub.c src/usb_hub.c src/ohci.c src/hid.c src/platform.c -pthread */
++#include "ohci.h"
++#include "usb_hub.h"
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++static PtUsbDevice hub;
++static uint8_t data[64];
++static void reset(void *p) {
++    pt_hid_reset(p);
++}
++static unsigned address(void *p) {
++    return ((PtHid *)p)->address;
++}
++static int packet(void *p, unsigned ep, unsigned pid, uint8_t *b, unsigned n, uint16_t frame) {
++    return pt_hid_packet(p, ep, pid, b, n, frame);
++}
++static int control(PtUsbDevice *d, unsigned type, unsigned req, unsigned value, unsigned index, unsigned length) {
++    uint8_t s[8] = {(uint8_t)type, (uint8_t)req, (uint8_t)value, (uint8_t)(value >> 8), (uint8_t)index, 0, (uint8_t)length, 0};
++    if (d->packet(d->opaque, 0, PT_USB_SETUP, s, 8, 0) != 8)
++        return -1;
++    int n = 0;
++    if (type & 128) {
++        for (int got = 8; got == 8 && n < (int)length; n += got)
++            if ((got = d->packet(d->opaque, 0, PT_USB_IN, data + n, 8, 0)) < 0)
++                return -1;
++        return d->packet(d->opaque, 0, PT_USB_OUT, data, 0, 0) ? -1 : n;
++    }
++    return d->packet(d->opaque, 0, PT_USB_IN, data, 0, 0);
++}
++static unsigned port(unsigned k) { /* status | change << 16 */
++    assert(control(&hub, 0xa3, 0, 0, k, 4) == 4);
++    return (unsigned)pt_read_le(data, 4);
++}
++int main(void) {
++    PtHid h[2];
++    PtUsbHub u;
++    pt_hid_init(&h[0], PT_HID_KEYBOARD);
++    pt_hid_init(&h[1], PT_HID_MOUSE);
++    pt_usb_hub_init(&u);
++    u.child[0] = (PtUsbDevice){&h[0], reset, address, packet};
++    u.child[1] = (PtUsbDevice){&h[1], reset, address, packet};
++    hub = pt_usb_hub_device(&u);
++    assert(control(&hub, 0x80, 6, 0x100, 0, 18) == 18 && data[4] == 9);
++    assert(control(&hub, 0xa0, 6, 0x2900, 0, 64) == 9 && data[2] == PT_USB_HUB_PORTS);
++    assert(control(&hub, 0xa3, 0, 0, 1, 4) == -1); /* not configured yet */
++    assert(!control(&hub, 0, 5, 9, 0, 0) && hub.address(hub.opaque) == 9);
++    assert(!control(&hub, 0, 9, 1, 0, 0));
++    assert(port(1) == 0);
++    for (unsigned k = 1; k <= 3; k++)
++        assert(!control(&hub, 0x23, 3, 8, k, 0));
++    assert(port(1) == 0x10301 && port(2) == 0x10301 && port(3) == 0x100); /* powered, low speed, connected; port 3 is empty */
++    assert(hub.packet(hub.opaque, 1, PT_USB_IN, data, 1, 0) == 1 && data[0] == 6);
++    for (unsigned k = 1; k <= 2; k++)
++        assert(!control(&hub, 0x23, 1, 16, k, 0));
++    assert(hub.packet(hub.opaque, 1, PT_USB_IN, data, 1, 0) == PT_USB_NAK);
++    assert(!pt_usb_hub_find(&u, 0));
++    /* A reset takes its time, then exactly that device answers at address 0. */
++    assert(!control(&hub, 0x23, 3, 4, 2, 0) && port(2) == 0x311);
++    int frames = 0;
++    while (pt_usb_hub_frame(&u))
++        frames++;
++    assert(frames >= 9 && port(2) == 0x100303);
++    PtUsbDevice *mouse = pt_usb_hub_find(&u, 0);
++    assert(mouse == &u.child[1] && !control(mouse, 0, 5, 3, 0, 0));
++    assert(pt_usb_hub_find(&u, 3) == mouse && !pt_usb_hub_find(&u, 0));
++    /* Out: it no longer answers and the hub says so once; in again: it waits for a reset. */
++    assert(!control(&hub, 0x23, 1, 20, 2, 0));
++    pt_usb_hub_plug(&u, 1, 0);
++    pt_usb_hub_plug(&u, 1, 0);
++    assert(port(2) == 0x30100 && !pt_usb_hub_find(&u, 3));
++    pt_usb_hub_plug(&u, 1, 1);
++    assert((port(2) & 0xffff) == 0x301 && !pt_usb_hub_find(&u, 3));
++    assert(control(&hub, 0x23, 3, 8, 4, 0) == -1); /* no such port */
++    puts("usb hub: PASS");
++}
+diff --git a/tools/build-optics.sh b/tools/build-optics.sh
+index 3c5bff9..a269752 100644
+--- a/tools/build-optics.sh
++++ b/tools/build-optics.sh
+@@ -30,7 +30,7 @@ done
+ D=$O/dev
+ mkdir -p "$D"
+ dev=""
+-for unit in platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu i2c nvram board devices net_rtl net_gem net_user web voodoo1 vsa100 vsa100_2d vsa100_3d vsa100_fifo vsa100_gpu vsa100_pair vsa100_pixel vsa100_texture; do
++for unit in platform block dma scsi atapi ata hid input usb_msc usb_uvc usb_hub ohci audio audio_macos adb pmu i2c nvram board devices net_rtl net_gem net_user web voodoo1 vsa100 vsa100_2d vsa100_3d vsa100_fifo vsa100_gpu vsa100_pair vsa100_pixel vsa100_texture; do
+     clang -std=c11 -D_DARWIN_C_SOURCE -O2 -Wall -Wextra -Werror -Iinclude -c "src/$unit.c" -o "$D/$unit.o" -pthread
+     dev="$dev $D/$unit.o"
+ done
+@@ -155,7 +155,9 @@ if [ -z "${OPTICS_NO_TESTS:-}" ]; then
+     # Two CPUs: the OpenPIC as AppleMPIC drives it.
+     clang -std=c11 -D_DARWIN_C_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/openpic-smp.c src/platform.c -pthread -o build/test-openpic-smp
+     ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test-openpic-smp
+-    clang -std=c11 -D_DARWIN_C_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/ohci-quiet.c src/ohci.c src/hid.c src/platform.c -pthread -o build/test-ohci-quiet
++    clang -std=c11 -D_DARWIN_C_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/usb-hub.c src/ohci.c src/usb_hub.c src/hid.c src/platform.c -pthread -o build/test-usb-hub
++    ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test-usb-hub
++    clang -std=c11 -D_DARWIN_C_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude tests/ohci-quiet.c src/ohci.c src/usb_hub.c src/hid.c src/platform.c -pthread -o build/test-ohci-quiet
+     ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 build/test-ohci-quiet
+     # Two CPUs: their lock under two threads (parallel, then taking turns), under ThreadSanitizer.
+     clang -std=gnu11 -O1 -g -Wall -Wextra -Werror -fsanitize=thread tests/smp-lock.c "$E"/smp.c -pthread -o build/test-smp-lock
+diff --git a/tools/check_S4.py b/tools/check_S4.py
+index 54d52b7..d8fe268 100644
+--- a/tools/check_S4.py
++++ b/tools/check_S4.py
+@@ -8,7 +8,7 @@ from pathlib import Path
+ import subprocess
+ import tempfile
+ 
+-UNITS = ('platform block dma scsi atapi ata hid input usb_msc usb_uvc ohci audio audio_macos pmu i2c nvram board devices').split()
++UNITS = ('platform block dma scsi atapi ata hid input usb_msc usb_uvc usb_hub ohci audio audio_macos adb pmu i2c nvram board devices').split()
+ 
+ 
+ def anchor(text, s):  # the one span of text that s matches, whitespace aside (the sources are clang-formatted)
+@@ -79,6 +79,7 @@ def main():
+         'product',
+         'platform-v3',
+         'pmu-faults',
++        'adb',
+         'optical',
+         'media-lifetime',
+         'media-readonly',
+diff --git a/tools/test-optics-contracts.py b/tools/test-optics-contracts.py
+index 28bc61c..6b4f8d4 100644
+--- a/tools/test-optics-contracts.py
++++ b/tools/test-optics-contracts.py
+@@ -107,6 +107,8 @@ test('optics-bitblt-multi', {'OPTICS_BITBLT_MULTI': '1'}, {'OPTICS_BITBLT_MULTI'
+ test('optics-paint-multi', {'OPTICS_BITBLT_MULTI': '1'}, {'OPTICS_BITBLT_MULTI': '0'})
+ test('optics-cntl-paint')
+ test('optics-host-data')
++test('optics-rage128', {'OPTICS_2D_CONTRACT': '1'})
++test('optics-rage128', args=['r128'])
+ test('optics-byte-matrix')
+ test(
+     'optics-owner-memory-policy',

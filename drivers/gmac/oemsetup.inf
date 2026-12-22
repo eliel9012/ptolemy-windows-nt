@@ -1,0 +1,222 @@
+; Installs gmac.sys from the Network control panel (Adapters, Add, Have Disk). The language of the interpreter's
+; environment is "ENG" in every localized NT 4.0. BusNumber: the PCI bus of the chip as NT counts it.
+[Identification]
+    OptionType = NetAdapter
+[PlatformsSupported]
+    ISA
+    EISA
+    PCI
+    "Jazz-Internal Bus"
+[LanguagesSupported]
+    ENG
+[Options]
+    GMAC
+[OptionsTextENG]
+    GMAC = "Ethernet GMAC do Power Mac"
+[Source Media Descriptions]
+    1 = "Drivers do Power Mac para Windows NT" , TAGFILE = gmac.sys
+[Signature]
+    FileType = MICROSOFT_FILE
+[GetSignature]
+    read-syms Signature
+    return $(FileType)
+[ProductType]
+STF_PRODUCT  = Winnt
+STF_PLATFORM = ppc
+[Files-Inf]
+2, oemsetup.inf, SIZE=1000, RENAME=$(!UG_Filename)
+[Files-GMAC]
+1, gmac.sys, SIZE=999
+
+[Constants]
+UtilityInf      = "UTILITY.INF"
+SubroutineInf   = "SUBROUTN.INF"
+Exit_Code       = 0
+ExitCodeOk      = 0
+ExitCodeCancel  = 1
+ExitCodeFatal   = 2
+from            = ""
+to              = ""
+KeyNull         = ""
+MAXIMUM_ALLOWED = 33554432
+NoTitle         = 0
+KeyProduct      = ""
+Manufacturer    = "PowerMac"
+Software        = "GMAC"
+SoftwareTitle   = "Driver Ethernet GMAC do Power Mac"
+Hardware        = "GMAC"
+HardwareTitle   = "Ethernet GMAC do Power Mac"
+ImagePath       = "\SystemRoot\System32\drivers\gmac.sys"
+EventDLL        = "%SystemRoot%\System32\netevent.dll"
+ProductKeyName  = $(!NTN_SoftwareBase)"\"$(Manufacturer)"\"$(Software)"\CurrentVersion"
+FunctionTitle   = "Instalacao da Ethernet GMAC do Power Mac"
+ProCaption      = "Instalacao do Windows NT"
+ProCancel       = "Cancelar"
+ProCancelMsg    = "Deseja cancelar a copia dos arquivos?"
+ProCancelCap    = "Rede"
+ProText1        = "Copiando:"
+ProText2        = "Para:"
+ShellCodeErrorTitle = "Erro na instalacao da Ethernet GMAC"
+[date]
+    Now = {} ? $(!LIBHANDLE) GetSystemDate
+
+[Identify]
+    read-syms Identification
+    set Status     = STATUS_SUCCESSFUL
+    set Identifier = $(OptionType)
+    set Media      = #("Source Media Descriptions", 1, 1)
+    Return $(Status) $(Identifier) $(Media)
+[ReturnOptions]
+    set OptionList     = {}
+    set OptionTextList = {}
+    set LanguageList   = ^(LanguagesSupported, 1)
+    Ifcontains(i) $($0) in $(LanguageList)
+        set OptionList     = ^(Options, 1)
+        set OptionTextList = ^(OptionsText$($0), 1)
+        set Status         = STATUS_SUCCESSFUL
+    else
+        set Status = STATUS_NOLANGUAGE
+    endif
+    Return $(Status) $(OptionList) $(OptionTextList)
+
+[InstallOption]
+    set Option   = $($1)
+    set SrcDir   = $($2)
+    set AddCopy  = $($3)
+    set DoCopy   = $($4)
+    set DoConfig = $($5)
+    set CommonStatus = STATUS_SUCCESSFUL
+    set Error    = ""
+    read-syms Constants
+    detect date
+    set-title $(FunctionTitle)
+    Ifstr(i) $(!NTN_InstallMode) == deinstall
+        goto remove
+    else-Ifstr(i) $(!NTN_InstallMode) == update
+        goto done
+    else-Ifstr(i) $(!NTN_InstallMode) == bind
+        goto done
+    else-Ifstr(i) $(!NTN_InstallMode) == configure
+        goto done
+    endif
+add = +
+    OpenRegKey $(!REG_H_LOCAL) "" $(ProductKeyName) $(MAXIMUM_ALLOWED) KeyProduct
+    Ifstr $(KeyProduct) != $(KeyNull)           ; one GMAC per machine
+        CloseRegKey $(KeyProduct)
+        set CommonStatus = STATUS_USERCANCEL
+        goto done
+    endif
+    StartWait
+    Ifstr(i) $(DoCopy) == "YES"
+        Shell $(UtilityInf), DoAskSource, $(!STF_CWDDIR), $(SrcDir) YES
+        ifint $($ShellCode) != $(!SHELL_CODE_OK)
+            goto failed
+        endif
+        Ifstr(i) $($R0) != STATUS_SUCCESSFUL
+            set CommonStatus = $($R0)
+            goto finished
+        endif
+        set SrcDir = $($R1)
+    endif
+    install "Install-Option"
+    ifstr(i) $(STF_INSTALL_OUTCOME) != STF_SUCCESS
+        goto failed
+    endif
+
+    Shell $(UtilityInf), AddSoftwareComponent, $(Manufacturer), $(Software), $(Software), $(SoftwareTitle), +
+        $(STF_CONTEXTINFNAME), $(ImagePath), "kernel", "NDIS", {}, "", $(EventDLL)
+    ifint $($ShellCode) != $(!SHELL_CODE_OK)
+        goto failed
+    endif
+    Ifstr(i) $($R0) != NO_ERROR
+        goto failed
+    endif
+    set ProductKey   = $($R1)
+    set NetRuleKey   = $($R2)
+    set ServiceKey   = $($R3)
+    set ParameterKey = $($R4)
+    set LinkageKey   = $($R5)
+    set Values = {{SoftwareType,$(NoTitle),$(!REG_VT_SZ),"driver"},+
+                  {MajorVersion,$(NoTitle),$(!REG_VT_DWORD),4},+
+                  {MinorVersion,$(NoTitle),$(!REG_VT_DWORD),0},+
+                  {Title,$(NoTitle),$(!REG_VT_SZ),$(SoftwareTitle)},+
+                  {Description,$(NoTitle),$(!REG_VT_SZ),$(SoftwareTitle)},+
+                  {ServiceName,$(NoTitle),$(!REG_VT_SZ),$(Software)},+
+                  {InstallDate,$(NoTitle),$(!REG_VT_DWORD),*($(Now),1)}}
+    Shell $(UtilityInf), AddValueList, $(ProductKey), $(Values)
+    set Values = {{type,$(NoTitle),$(!REG_VT_SZ),"gmacSys ndisDriver gmacDriver"},+
+                  {use,$(NoTitle),$(!REG_VT_SZ),"driver"},+
+                  {bindform,$(NoTitle),$(!REG_VT_SZ),"""GMACSys"" yes no container"},+
+                  {class,$(NoTitle),$(!REG_VT_MULTI_SZ),{"gmacDriver basic"}},+
+                  {bindable,$(NoTitle),$(!REG_VT_MULTI_SZ),{"gmacDriver gmacAdapter non exclusive 100"}},+
+                  {InfOption,$(NoTitle),$(!REG_VT_SZ),$(Option)}}
+    Shell $(UtilityInf), AddValueList, $(NetRuleKey), $(Values)
+    CloseRegKey $(ProductKey)
+    CloseRegKey $(NetRuleKey)
+    CloseRegKey $(ServiceKey)
+    CloseRegKey $(ParameterKey)
+    CloseRegKey $(LinkageKey)
+
+    Shell $(UtilityInf), AddHardwareComponent, $(Hardware), $(STF_CONTEXTINFNAME), $(ProductKeyName)
+    ifint $($ShellCode) != $(!SHELL_CODE_OK)
+        goto failed
+    endif
+    Ifstr(i) $($R0) != NO_ERROR
+        goto failed
+    endif
+    set CardKey      = $($R1)
+    set NetRuleKey   = $($R2)
+    set ParameterKey = $($R3)
+    set CardNumber   = $($R4)
+    set CardService  = $($R5)
+    set Values = {{Manufacturer,$(NoTitle),$(!REG_VT_SZ),$(Manufacturer)},+
+                  {Title,$(NoTitle),$(!REG_VT_SZ),"["$(CardNumber)"] "$(HardwareTitle)},+
+                  {Description,$(NoTitle),$(!REG_VT_SZ),$(HardwareTitle)},+
+                  {ProductName,$(NoTitle),$(!REG_VT_SZ),$(Hardware)},+
+                  {ServiceName,$(NoTitle),$(!REG_VT_SZ),$(CardService)},+
+                  {OperationsSupport,$(NoTitle),$(!REG_VT_DWORD),132},+
+                  {InstallDate,$(NoTitle),$(!REG_VT_DWORD),*($(Now),1)}}
+    Shell $(UtilityInf), AddValueList, $(CardKey), $(Values)
+    set Values = {{BusType,$(NoTitle),$(!REG_VT_DWORD),5},+
+                  {BusNumber,$(NoTitle),$(!REG_VT_DWORD),1},+
+                  {MediaType,$(NoTitle),$(!REG_VT_DWORD),1}}
+    Shell $(UtilityInf), AddValueList, $(ParameterKey), $(Values)
+    set BindForm = """"$(Hardware)$(CardNumber)""" yes yes container"
+    set Values = {{type,$(NoTitle),$(!REG_VT_SZ),"gmac gmacAdapter"},+
+                  {bindform,$(NoTitle),$(!REG_VT_SZ),$(BindForm)},+
+                  {class,$(NoTitle),$(!REG_VT_MULTI_SZ),{"gmacAdapter basic"}},+
+                  {InfOption,$(NoTitle),$(!REG_VT_SZ),$(Option)}}
+    Shell $(UtilityInf), AddValueList, $(NetRuleKey), $(Values)
+    CloseRegKey $(CardKey)
+    CloseRegKey $(NetRuleKey)
+    CloseRegKey $(ParameterKey)
+finished = +
+    EndWait
+    goto done
+remove = +
+    Ifstr(i) $(ProductKeyName) == $(!NTN_RegBase)
+        Shell $(UtilityInf), RemoveSoftwareComponent, $(Manufacturer), $(Software)
+    else
+        Shell $(UtilityInf), RemoveHardwareComponent, $(Manufacturer), $(Software), $(!NTN_RegBase)
+    endif
+    ifint $($ShellCode) != $(!SHELL_CODE_OK)
+        goto failed
+    endif
+    goto done
+failed = +
+    EndWait
+    Shell $(SubroutineInf) SetupMessage, $(!STF_LANGUAGE), "FATAL", $(ShellCodeErrorTitle)
+    set CommonStatus = STATUS_FAILED
+done = +
+    Return $(CommonStatus)
+
+[Install-Option]
+    set STF_VITAL = ""
+    ifstr(i) $(AddCopy) == "YES"
+        AddSectionFilesToCopyList Files-$(Option) $(SrcDir) $(!STF_WINDOWSSYSPATH)\drivers
+    endif
+    ifstr(i) $(DoCopy) == "YES"
+        set !STF_NCPA_FLUSH_COPYLIST = TRUE
+        CopyFilesInCopyList
+    endif
+    Exit

@@ -1,0 +1,193 @@
+diff --git a/arcloader_unin/Makefile b/arcloader_unin/Makefile
+index eae9942..35d37f2 100644
+--- a/arcloader_unin/Makefile
++++ b/arcloader_unin/Makefile
+@@ -8,6 +8,8 @@ CFLAGS = -mcpu=750 -m32 -mhard-float -mno-eabi -mno-sdata
+ CFLAGS += -ffreestanding -ffunction-sections -fdata-sections
+ CFLAGS += -I../baselibc/include
+ CFLAGS += -Wall -Wextra -Os
++# GCC 14+ turned these long-standing warnings into errors.
++CFLAGS += -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration
+ ASFLAGS =
+ LDFLAGS = -mcpu=750 -m32 -n -nostartfiles -nodefaultlibs -Wl,-gc-sections
+ 
+@@ -50,7 +52,7 @@ $(TARGET): $(OBJS)
+ 	@echo "  LINK      $@"
+ 	@$(CC) $(LDFLAGS) $(OBJS) $(LIBS) -o $@
+ 	@cp $(TARGET) $(TARGET:%.elf=%_unstripped.elf)
+-	@strip $(TARGET)
++	@$(STRIP) $(TARGET)
+ 
+ ifneq ($(LDSCRIPT),)
+ $(TARGET): $(LDSCRIPT)
+diff --git a/arcloader_unin/source/hwdesc.h b/arcloader_unin/source/hwdesc.h
+index 796d3b0..0e10084 100644
+--- a/arcloader_unin/source/hwdesc.h
++++ b/arcloader_unin/source/hwdesc.h
+@@ -4,6 +4,7 @@ enum { // MRF = "MacRISC Flag"
+ 	MRF_IN_EMULATOR = ARC_BIT(0),
+ 	MRF_VIA_IS_CUDA = ARC_BIT(1),
+ 	MRF_NO_ADB = ARC_BIT(2),
++	MRF_ADB_IS_HARDWARE = ARC_BIT(3), // Running in an emulator whose PMU answers ADB commands exactly like real hardware does.
+ };
+ 
+ typedef struct _HW_DESCRIPTION {
+diff --git a/arcloader_unin/source/main.c b/arcloader_unin/source/main.c
+index 3aa4bdb..37f3986 100644
+--- a/arcloader_unin/source/main.c
++++ b/arcloader_unin/source/main.c
+@@ -1441,7 +1441,13 @@ int _start(int argc, char** argv, tfpOpenFirmwareCall of) {
+ 	}
+ 	
+ 	if (OfFindDevice("pmu") == OFNULL && OfFindDevice("via-pmu") == OFNULL) s_MrpFlags |= MRF_VIA_IS_CUDA;
+-	if (OfFindDevice("adb-keyboard") == OFNULL) s_MrpFlags |= MRF_NO_ADB;
++	{
++		// QEMU's PMU answers ADB commands in its own format; an emulator that follows the hardware says so in the keyboard node.
++		OFHANDLE AdbKeyboard = OfFindDevice("adb-keyboard");
++		ULONG Hardware = 0;
++		if (AdbKeyboard == OFNULL) s_MrpFlags |= MRF_NO_ADB;
++		else if (ARC_SUCCESS(OfGetPropInt(AdbKeyboard, "hardware-pmu", &Hardware)) && Hardware != 0) s_MrpFlags |= MRF_ADB_IS_HARDWARE;
++	}
+ 	Desc->MrFlags = s_MrpFlags;
+ 	
+ 	bool HasPciBridge = false;
+diff --git a/arcunin/Makefile b/arcunin/Makefile
+index cfc15a9..8f5ea45 100644
+--- a/arcunin/Makefile
++++ b/arcunin/Makefile
+@@ -8,6 +8,8 @@ CFLAGS = -mcpu=750 -m32 -mlittle -mhard-float -mno-eabi -mno-sdata
+ CFLAGS += -ffreestanding -ffunction-sections -fdata-sections
+ CFLAGS += -I../baselibc/include
+ CFLAGS += -Wall -Wextra -O2 -g
++# GCC 14+ turned these long-standing warnings into errors.
++CFLAGS += -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration
+ ASFLAGS =
+ LDFLAGS = -mcpu=750 -m32 -mlittle -n -nostartfiles -nodefaultlibs -Wl,-gc-sections
+ 
+@@ -48,7 +50,7 @@ $(TARGET): $(OBJS)
+ 	@echo "  LINK      $@"
+ 	@$(CC) $(LDFLAGS) $(OBJS) $(LIBS) -o $@
+ 	@cp $(TARGET) $(TARGET:%.elf=%_unstripped.elf)
+-	@strip $(TARGET)
++	@$(STRIP) $(TARGET)
+ 
+ ifneq ($(LDSCRIPT),)
+ $(TARGET): $(LDSCRIPT)
+diff --git a/arcunin/source/hwdesc.h b/arcunin/source/hwdesc.h
+index 632e777..e7ae931 100644
+--- a/arcunin/source/hwdesc.h
++++ b/arcunin/source/hwdesc.h
+@@ -4,6 +4,7 @@ enum { // MRF = "MacRISC Flag"
+ 	MRF_IN_EMULATOR = ARC_BIT(0),
+ 	MRF_VIA_IS_CUDA = ARC_BIT(1),
+ 	MRF_NO_ADB = ARC_BIT(2),
++	MRF_ADB_IS_HARDWARE = ARC_BIT(3), // Running in an emulator whose PMU answers ADB commands exactly like real hardware does.
+ };
+ 
+ typedef struct _HW_DESCRIPTION {
+diff --git a/arcunin/source/int64div.c b/arcunin/source/int64div.c
+new file mode 100644
+index 0000000..299a7b4
+--- /dev/null
++++ b/arcunin/source/int64div.c
+@@ -0,0 +1,39 @@
++// 64-bit division helpers that the compiler calls on 32-bit targets.
++// devkitPPC only ships a big endian libgcc, which cannot be linked into this little endian binary.
++#include <stdint.h>
++
++static uint64_t UDivMod64(uint64_t Num, uint64_t Den, uint64_t* Rem) {
++	if ((Num >> 32) == 0 && (Den >> 32) == 0) {
++		uint32_t Num32 = (uint32_t)Num, Den32 = (uint32_t)Den;
++		*Rem = Num32 % Den32;
++		return Num32 / Den32;
++	}
++	uint64_t Quot = 0, R = 0;
++	for (int Bit = 63; Bit >= 0; Bit--) {
++		uint32_t Carry = (uint32_t)(R >> 63);
++		R = (R << 1) | ((Num >> Bit) & 1);
++		if (Carry || R >= Den) {
++			R -= Den;
++			Quot |= 1ull << Bit;
++		}
++	}
++	*Rem = R;
++	return Quot;
++}
++
++uint64_t __udivdi3(uint64_t Num, uint64_t Den) {
++	uint64_t Rem;
++	return UDivMod64(Num, Den, &Rem);
++}
++
++uint64_t __umoddi3(uint64_t Num, uint64_t Den) {
++	uint64_t Rem;
++	UDivMod64(Num, Den, &Rem);
++	return Rem;
++}
++
++int64_t __divdi3(int64_t Num, int64_t Den) {
++	uint64_t Rem;
++	uint64_t Quot = UDivMod64(Num < 0 ? -(uint64_t)Num : (uint64_t)Num, Den < 0 ? -(uint64_t)Den : (uint64_t)Den, &Rem);
++	return (int64_t)((Num < 0) != (Den < 0) ? -Quot : Quot);
++}
+diff --git a/arcunin/source/main.c b/arcunin/source/main.c
+index 1e5ee81..ea75726 100644
+--- a/arcunin/source/main.c
++++ b/arcunin/source/main.c
+@@ -776,12 +776,14 @@ void ARC_NORETURN FwMain(PHW_DESCRIPTION Desc) {
+ 	setup_timers(Desc->DecrementerFrequency);
+ 	// PXI.
+ 	printf("Init pxi...\r\n");
+-	PxiInit(PciPhysToVirt(Desc->MacIoStart + 0x16000), (Desc->MrFlags & MRF_IN_EMULATOR) != 0);
++	// Only QEMU needs the workarounds for its PMU and ADB.
++	bool AdbQuirks = (Desc->MrFlags & (MRF_IN_EMULATOR | MRF_ADB_IS_HARDWARE)) == MRF_IN_EMULATOR;
++	PxiInit(PciPhysToVirt(Desc->MacIoStart + 0x16000), AdbQuirks);
+ 	// ADB.
+ 	if ((Desc->MrFlags & MRF_NO_ADB) == 0) {
+ 		int adb_bus_init(bool IsEmulator);
+ 		printf("Init adb...\r\n");
+-		adb_bus_init((Desc->MrFlags & MRF_IN_EMULATOR) != 0);
++		adb_bus_init(AdbQuirks);
+ 	}
+ 
+ 	// USB controllers.
+@@ -832,5 +834,4 @@ void ARC_NORETURN FwMain(PHW_DESCRIPTION Desc) {
+ 	ArcMain();
+ 	// should never reach here
+ 	while (1) {}
+-	return 0;
+ }
+diff --git a/arcunin/source/usbohci.c b/arcunin/source/usbohci.c
+index 3e91eff..9950b85 100644
+--- a/arcunin/source/usbohci.c
++++ b/arcunin/source/usbohci.c
+@@ -473,6 +473,11 @@ wait_for_ed(usbdev_t* dev, ed_t* head, int pages)
+ 	return 0;
+ }
+ 
++/* What to clear before a transfer: everything but WritebackDoneHead and RootHubStatusChange. Clearing the first one throws
++   away the interrupt TDs that finished since the last look: behind a hub, which is polled with control transfers, a
++   keyboard lost all of its 20 TDs that way within seconds and went dead. The second one tells of a device plugged in. */
++#define OHCI_STALE_INTERRUPTS ((1u << 30) | (0x7F & ~(WritebackDoneHead | RootHubStatusChange)))
++
+ static void
+ ohci_free_ed (ed_t *const head)
+ {
+@@ -643,7 +648,7 @@ ohci_control (usbdev_t *dev, direction_t dir, int drlen, void *devreq, int dalen
+ 	/* activate schedule */
+ 	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcControlHeadED, __cpu_to_le32(virt_to_phys(head)));
+ 	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcControl, READ_OPREG(OHCI_INST(dev->controller), HcControl) | __cpu_to_le32(ControlListEnable));
+-	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcInterruptStatus, __cpu_to_le32((1u << 30) | 0x7F));
++	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcInterruptStatus, __cpu_to_le32(OHCI_STALE_INTERRUPTS));
+ 	WRITE_OPREG(OHCI_INST(dev->controller)->opreg->HcCommandStatus, __cpu_to_le32(ControlListFilled));
+ 
+ 	int failure = wait_for_ed(dev, head,
+@@ -784,7 +789,7 @@ ohci_bulk (endpoint_t *ep, int dalen, u8 *data, int finalize)
+ 	/* activate schedule */
+ 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcBulkHeadED, __cpu_to_le32(virt_to_phys(head)));
+ 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcControl, READ_OPREG(OHCI_INST(ep->dev->controller), HcControl) | __cpu_to_le32(BulkListEnable));
+-	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcInterruptStatus, __cpu_to_le32((1u << 30) | 0x7F));
++	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcInterruptStatus, __cpu_to_le32(OHCI_STALE_INTERRUPTS));
+ 	WRITE_OPREG(OHCI_INST(ep->dev->controller)->opreg->HcCommandStatus, __cpu_to_le32(BulkListFilled));
+ 
+ 	int failure = wait_for_ed(ep->dev, head, pages);

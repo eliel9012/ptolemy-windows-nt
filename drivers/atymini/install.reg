@@ -1,0 +1,23 @@
+REGEDIT4
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\atymini]
+"Type"=dword:00000001
+"Start"=dword:00000001
+"ErrorControl"=dword:00000000
+"Group"="Video Init"
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\atymini\Device0]
+"InstalledDisplayDrivers"=hex(7):61,74,79,64,69,73,70,00,00
+"VgaCompatible"=dword:00000000
+"Device Description"="ATI Rage 128 / Radeon"
+"DefaultSettings.BitsPerPel"=dword:00000020
+"DefaultSettings.XResolution"=dword:00000400
+"DefaultSettings.YResolution"=dword:00000300
+"DefaultSettings.VRefresh"=dword:0000003c
+"DefaultSettings.Flags"=dword:00000000
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\atymini\Video]
+"Service"="atymini"
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\offrmbuf]
+"Start"=dword:00000004
