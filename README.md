@@ -135,6 +135,20 @@ python3 drivers/usbhid/add-to-setup.py RELEASE/drivers.img && tools/make-firmwar
 
 The firmware CD must be in the drive at each start.
 
+## Dual boot with Mac OS 9
+
+Rehearsed in Ptolemy on one 8 GB disk with Mac OS 9.2.1 and NT 4.0: three rounds of starting, using and shutting down
+each system. Neither changed a sector of the other's partition, nor of the firmware's. Not tested on a real Mac.
+
+1. In *Repartition disk for NT installation*, ask for a Mac partition too. **It erases the disk.**
+2. Install Mac OS 9 first. In its installer choose the Mac partition as the destination and, under *Options*, turn off
+   *Update Apple Hard Disk Drivers*: the disk has drivers that maciNTosh patched.
+3. Install NT as above. It shows the Mac partition as unknown; do not delete or format it.
+
+`patches/macintosh.patch` makes the firmware's partition `Apple_Bootstrap` when there is a Mac partition. As
+`Apple_HFS`, Mac OS 9 mounted it and cleared its blessed folder, which Open Firmware needs to start it.
+In Ptolemy, NT still starts from the firmware CD: its OpenBIOS does not read that partition.
+
 ## Known problems
 
 - Without `--network-gmac`, NT reports at startup that a service or driver failed: it is the network driver without its card.

@@ -73,6 +73,30 @@ index cfc15a9..8f5ea45 100644
  
  ifneq ($(LDSCRIPT),)
  $(TARGET): $(LDSCRIPT)
+diff --git a/arcunin/source/arcfs.c b/arcunin/source/arcfs.c
+index 38be128..642e9c1 100644
+--- a/arcunin/source/arcfs.c
++++ b/arcunin/source/arcfs.c
+@@ -1337,7 +1337,9 @@ ARC_STATUS ArcFsRepartitionDisk(ULONG DeviceId, ULONG NtPartMb, PULONG MacPartsM
+ 		// Partition 6: boot partition
+ 		ApmpInit(&Apm[5], ApmPartitionsCount, REPART_APM_PART6_START, REPART_APM_PART6_SIZE, false);
+ 		strncpy(Apm[5].Name, "Windows NT", sizeof(Apm[5].Name));
+-		strncpy(Apm[5].Type, "Apple_HFS", sizeof(Apm[5].Type));
++		// Mac OS 9 mounts an Apple_HFS partition and clears its blessed folder, so Open Firmware can no longer start it.
++		// It leaves Apple_Bootstrap alone. The OS9 drivers need one Apple_HFS partition: use it when there is a Mac partition.
++		strncpy(Apm[5].Type, CountMacParts != 0 ? "Apple_Bootstrap" : "Apple_HFS", sizeof(Apm[5].Type));
+ 		Apm[5].Status = 0x40000033;
+ 
+ 		// Partition 7: dummy partition for covering up to the end of the OS partition in MBR for NT
+@@ -1656,7 +1658,7 @@ ARC_STATUS ArcFsUpdateBootPartition(ULONG DeviceId) {
+ 	if (ApmEntry.ApmTableSectors > 63) return _EBADF;
+ 	if (ApmEntry.SectorStart != REPART_APM_PART6_START) return _EBADF;
+ 	if (ApmEntry.SectorCount != REPART_APM_PART6_SIZE) return _EBADF;
+-	if (strcmp(ApmEntry.Type, "Apple_HFS") != 0 && strcmp(ApmEntry.Type, "Apple_Boot") != 0) return _EBADF;
++	if (strcmp(ApmEntry.Type, "Apple_HFS") != 0 && strcmp(ApmEntry.Type, "Apple_Boot") != 0 && strcmp(ApmEntry.Type, "Apple_Bootstrap") != 0) return _EBADF;
+ 
+ 	// APM partition entry looks ok
+ 
 diff --git a/arcunin/source/hwdesc.h b/arcunin/source/hwdesc.h
 index 632e777..e7ae931 100644
 --- a/arcunin/source/hwdesc.h
